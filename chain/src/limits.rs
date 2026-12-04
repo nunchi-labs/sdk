@@ -19,7 +19,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 /// `max_message_size` that admits every payload a DKG-backed engine sends.
 ///
-/// Commonware 2026.10 sizes each authenticated channel from this value.
+/// Commonware 2026.11 sizes each authenticated channel from this value.
 /// [`commonware_p2p::Sender::send`] panics when a payload is larger, and a peer
 /// that sends one is disconnected. The bound is the maximum of:
 ///
@@ -41,7 +41,7 @@ where
     Ext: BlockExtension + Clone + Send + Sync,
 {
     let committee = participants.get();
-    max_message_size(&[
+    max_message_size([
         orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee),
         marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee, block_codec_config),
         probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee),

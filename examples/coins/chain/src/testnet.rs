@@ -849,23 +849,11 @@ pub fn generate_local_testnet(config: LocalTestnetConfig) -> Result<LocalTestnet
     })
 }
 
-fn local_handshake(
-    signer: ed25519::PrivateKey,
-) -> commonware_stream::SakeCups<ed25519::PrivateKey, commonware_cryptography::ChaCha20Poly1305>
-{
-    use commonware_stream::{
-        cups::{self, Cups},
-        sake::{self, Sake},
-    };
-    Cups::<_, commonware_cryptography::ChaCha20Poly1305>::new(
-        Sake {
-            signer,
-            synchrony_bound: std::time::Duration::from_secs(5),
-            max_handshake_age: std::time::Duration::from_secs(10),
-            version: sake::Version::V1,
-        },
-        cups::Version::V1,
-    )
+fn local_handshake(signer: ed25519::PrivateKey) -> nunchi_crypto::pq::ValidatorCups {
+    // Epoch u64::MAX stays on SAKE V1. A deployment that wants the hybrid
+    // handshake builds `UpgradingHandshake::post_quantum` and calls
+    // `observe_epoch` as consensus advances.
+    nunchi_crypto::pq::classical_cups(signer)
 }
 
 fn channel_quota(rate_per_second: u32) -> Quota {

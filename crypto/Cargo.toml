@@ -7,9 +7,38 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Post-quantum handshake and ML-DSA-65 identity. Account signatures stay
+# Ed25519 and P-256; see `pq`.
+pq = [
+    "dep:commonware-cryptography-curve25519",
+    "dep:commonware-math",
+    "dep:commonware-runtime",
+    "dep:commonware-p2p",
+    "dep:commonware-stream",
+    "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:rand_core",
+    "dep:zeroize",
+]
+
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
+commonware-cryptography-curve25519 = { workspace = true, optional = true }
 commonware-macros = { workspace = true }
+commonware-math = { workspace = true, optional = true }
+commonware-p2p = { workspace = true, optional = true }
+commonware-runtime = { workspace = true, optional = true }
+commonware-stream = { workspace = true, optional = true }
+commonware-utils = { workspace = true }
+ml-dsa = { workspace = true, optional = true, default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { workspace = true, optional = true, default-features = false, features = ["alloc", "zeroize"] }
+rand_core = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures = { workspace = true }

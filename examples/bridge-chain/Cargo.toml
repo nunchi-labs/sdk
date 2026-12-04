@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 nunchi-bridge = { workspace = true }
+nunchi-crypto = { workspace = true, features = ["pq"] }
 nunchi-chain = { workspace = true }
 nunchi-common = { workspace = true }
 nunchi-dkg = { workspace = true }

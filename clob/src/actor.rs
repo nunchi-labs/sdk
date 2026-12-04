@@ -7,7 +7,6 @@ use crate::{
     OrderId, Transaction, MAX_MATCH_BATCH_FILLS, MAX_MATCH_BATCH_ORDERS,
 };
 use commonware_codec::{Encode, Read};
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Handle, Spawner};
 use futures::{
@@ -437,7 +436,7 @@ impl ClobActor {
 
     fn handle_network<P>(&mut self, peer: P, mut bytes: commonware_runtime::IoBuf)
     where
-        P: PublicKey,
+        P: std::fmt::Debug,
     {
         match Transaction::read_cfg(&mut bytes, &()) {
             Ok(tx) => match self.accept_order(tx) {

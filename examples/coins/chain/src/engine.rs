@@ -173,7 +173,6 @@ type ShardMailbox = shards::Mailbox<
     Block,
     commonware_coding::ReedSolomon<commonware_cryptography::Sha256>,
     commonware_cryptography::Sha256,
-    PublicKey,
 >;
 
 /// The engine that drives the coins-chain [Application].
@@ -1049,10 +1048,10 @@ fn block_state_target(
     commonware_storage::mmr::Family,
     Digest,
 > {
-    commonware_storage::qmdb::sync::Target::new(
-        block.header.state_root,
-        block.header.state_range.clone(),
-    )
+    commonware_storage::qmdb::sync::Target {
+        root: block.header.state_root,
+        range: block.header.state_range.clone(),
+    }
 }
 
 const MARSHAL_PROCESSED_KEY: U64 = U64::new(0xFF);

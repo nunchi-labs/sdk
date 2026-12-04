@@ -7,6 +7,6 @@ publish = false
 [dependencies]
 nunchi-crypto = { path = "../../../crypto" }
 nunchi-common = { path = "../../../common" }
-commonware-codec = "2026.10.0"
-commonware-cryptography = "2026.10.0"
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "01797091158ddc45b436dfa2ecfcb32b350b4cc2" }
+commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "01797091158ddc45b436dfa2ecfcb32b350b4cc2" }
 hex = "0.4"

@@ -163,7 +163,7 @@ type ShardsEngine<E, B, P, S> = shards::Engine<
     PublicKey,
     S,
 >;
-type ShardMailbox = shards::Mailbox<Block, ReedSolomon<Sha256>, Sha256, PublicKey>;
+type ShardMailbox = shards::Mailbox<Block, ReedSolomon<Sha256>, Sha256>;
 
 /// The engine that drives a bridge-chain validator.
 #[allow(clippy::type_complexity)]
