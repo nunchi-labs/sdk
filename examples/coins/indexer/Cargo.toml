@@ -3,6 +3,7 @@ name = "nunchi-coins-indexer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Serve indexed coins-chain consensus activity."
 publish = false
 

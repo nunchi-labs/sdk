@@ -3,6 +3,10 @@ name = "nunchi-oracle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 async-trait = { workspace = true }

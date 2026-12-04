@@ -301,11 +301,11 @@ pub fn lift_finalization<D: Digest>(
 ///
 /// The BLS orchestrator floor cannot hold this certificate. The ML-DSA engine
 /// resumes at its view. A BLS finalization returns `None`.
-pub fn ml_dsa_floor<D: Digest>(
+pub fn ml_dsa_floor<D>(
     finalization: &Finalization<ConsensusArchive, D>,
 ) -> Option<Finalization<MlDsaScheme, D>>
 where
-    D: Clone,
+    D: Digest + Clone,
     <MlDsaScheme as certificate::Verifier>::Certificate: Clone,
 {
     match &finalization.certificate {
