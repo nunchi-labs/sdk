@@ -194,10 +194,10 @@ mod tests {
     use commonware_utils::{non_empty_range, NZUsize};
 
     fn target(root: u8, start: u64, end: u64) -> Target<Family, Digest> {
-        Target::new(
-            Digest([root; 32]),
-            non_empty_range!(Location::new(start), Location::new(end)),
-        )
+        Target {
+            root: Digest([root; 32]),
+            range: non_empty_range!(Location::new(start), Location::new(end)),
+        }
     }
 
     fn candidate(

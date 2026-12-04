@@ -5,7 +5,7 @@ use crate::pool::Pool;
 use crate::status::TxStatus;
 use crate::tx::PoolTransaction;
 use commonware_codec::{Encode, Read};
-use commonware_cryptography::{sha256::Digest, PublicKey};
+use commonware_cryptography::sha256::Digest;
 use commonware_macros::select_loop;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{spawn_cell, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner};
@@ -474,7 +474,7 @@ where
 
     fn handle_network<P>(&mut self, peer: P, mut bytes: commonware_runtime::IoBuf)
     where
-        P: PublicKey,
+        P: std::fmt::Debug,
         T: Read<Cfg = ()>,
     {
         match T::read_cfg(&mut bytes, &()) {

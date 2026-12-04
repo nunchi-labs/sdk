@@ -12,6 +12,7 @@ mod ingress;
 pub mod public;
 pub mod protector;
 pub mod orchestrator;
+pub mod upgrade;
 mod setup;
 mod state;
 #[cfg(test)]
@@ -31,6 +32,10 @@ pub use public::{
     ProtocolConfigReadCfg, STATE_FORMAT_VERSION,
 };
 pub use setup::PeerConfig;
+pub use upgrade::{
+    ArchiveScheme, CertificatePlan, ConsensusArchive, Lift, MlDsaCommittee, MlDsaIdentity,
+    MlDsaScheme, PlanSelector,
+};
 pub use state::{
     Epoch as StoredEpoch, Reconciliation, ReconciliationPhase, Storage,
 };

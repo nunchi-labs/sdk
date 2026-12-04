@@ -1,6 +1,7 @@
 //! Coins-chain node-facing handles and query adapter.
 
-use crate::{application::Application, Scheme, Transaction};
+use crate::{application::Application, Transaction};
+use nunchi_dkg::ConsensusArchive;
 use commonware_consensus::marshal::core::Mailbox as MarshalMailbox;
 use commonware_cryptography::sha256::Digest;
 use commonware_glue::stateful::Mailbox as StatefulMailbox;
@@ -23,7 +24,7 @@ where
     pub submitter: MempoolHandle<Transaction>,
     pub clob: ClobMailbox,
     pub stateful: StatefulMailbox<E, Application>,
-    pub marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+    pub marshal: MarshalMailbox<ConsensusArchive, crate::EngineVariant>,
     pub applied_height: SharedAppliedHeight,
 }
 
@@ -35,7 +36,7 @@ where
         submitter: MempoolHandle<Transaction>,
         clob: ClobMailbox,
         stateful: StatefulMailbox<E, Application>,
-        marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+        marshal: MarshalMailbox<ConsensusArchive, crate::EngineVariant>,
         applied_height: SharedAppliedHeight,
     ) -> Self {
         Self {

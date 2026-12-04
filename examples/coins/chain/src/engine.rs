@@ -24,6 +24,7 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, ViewDelta},
     Epochable, Reporters,
 };
+use commonware_cryptography::certificate::Provider as CertificateProvider;
 use commonware_cryptography::{
     bls12381::{
         dkg::feldman_desmedt::Output,
@@ -116,6 +117,12 @@ pub struct Config<B: Blocker<PublicKey = PublicKey>, P: Manager<PublicKey = Publ
     pub genesis: Option<ChainGenesis>,
     pub indexer: Option<indexer::HttpClient>,
     pub indexer_spool_limits: indexer::SpoolLimits,
+    /// First epoch that signs ML-DSA-65 certificates. `u64::MAX` stays on BLS.
+    pub upgrade_epoch: u64,
+    /// ML-DSA committee identity of this validator. Required when `upgrade_epoch` is finite.
+    pub ml_dsa: Option<nunchi_dkg::MlDsaIdentity>,
+    /// Called with the epoch as that epoch's consensus engine starts.
+    pub on_epoch: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 type DkgActor<E, P> = nunchi_chain::DkgActor<E, P, Transaction, ClobExtension>;
@@ -136,7 +143,12 @@ type MarshaledApp<E, S> = BoxedAutomaton<
         FixedEpocher,
     >,
 >;
-type SchemeProvider = Provider<Scheme, ed25519::PrivateKey>;
+type BlsProvider = Provider<Scheme, ed25519::PrivateKey>;
+type ArchiveProvider = commonware_consensus::simplex::scheme::either::Provider<
+    BlsProvider,
+    commonware_cryptography::certificate::ConstantProvider<nunchi_dkg::MlDsaScheme, Epoch>,
+>;
+type SchemeProvider = ArchiveProvider;
 type Marshal<E, S> = MarshalActor<
     E,
     EngineVariant,
@@ -173,7 +185,6 @@ type ShardMailbox = shards::Mailbox<
     Block,
     commonware_coding::ReedSolomon<commonware_cryptography::Sha256>,
     commonware_cryptography::Sha256,
-    PublicKey,
 >;
 
 /// The engine that drives the coins-chain [Application].
@@ -200,12 +211,12 @@ where
     dkg_state: nunchi_chain::DkgState,
     startup_coordinator: Arc<Mutex<nunchi_chain::startup::StartupCoordinator>>,
     startup_reporter: StartupReporter,
-    startup_finalization: Option<Finalization<Scheme, BlockCommitment>>,
+    startup_finalization: Option<Finalization<nunchi_dkg::ConsensusArchive, BlockCommitment>>,
     genesis_commitment: BlockCommitment,
     shards: ShardsEngine<E, B, P, S>,
     shard_mailbox: ShardMailbox,
     marshal: Marshal<E, S>,
-    marshal_mailbox: marshal::core::Mailbox<Scheme, EngineVariant>,
+    marshal_mailbox: marshal::core::Mailbox<nunchi_dkg::ConsensusArchive, EngineVariant>,
     probe_handle: Handle<()>,
     state_sync_handle: Handle<()>,
     orchestrator: Orchestrator<E, B, S>,
@@ -301,12 +312,55 @@ where
             },
         );
 
+        if config.upgrade_epoch != u64::MAX && config.ml_dsa.is_none() {
+            panic!(
+                "upgrade epoch {} requires this validator's ML-DSA identity",
+                config.upgrade_epoch
+            );
+        }
+        let certificate_verifier = <BlsProvider as EpochProvider>::certificate_verifier(
+            &consensus_namespace,
+            &config.output,
+        );
+        let floor_verifier = certificate_verifier
+            .clone()
+            .expect("threshold scheme must support epoch-independent certificates");
+        let provider = Provider::new(
+            consensus_namespace.clone(),
+            config.signer.clone(),
+            certificate_verifier,
+        );
+        let ml_dsa_verifier = |identity: Option<&nunchi_dkg::MlDsaIdentity>| match identity {
+            Some(identity) if config.upgrade_epoch != u64::MAX => {
+                identity.verifier(&consensus_namespace)
+            }
+            _ => nunchi_dkg::upgrade::placeholder_verifier(&consensus_namespace),
+        };
+        let ml_dsa = config
+            .ml_dsa
+            .as_ref()
+            .filter(|_| config.upgrade_epoch != u64::MAX)
+            .and_then(|identity| identity.signing_scheme(&consensus_namespace));
+        let archive_selector = || {
+            nunchi_dkg::PlanSelector::new(nunchi_dkg::CertificatePlan {
+                upgrade_epoch: config.upgrade_epoch,
+            })
+        };
+        let archive_provider = commonware_consensus::simplex::scheme::either::Provider::new(
+            archive_selector(),
+            provider.clone(),
+            commonware_cryptography::certificate::ConstantProvider::new(ml_dsa_verifier(
+                config.ml_dsa.as_ref(),
+            )),
+        );
+
         let start = Instant::now();
         let opened_history = history::open(
             &context,
             &config.partition_prefix,
             page_cache.clone(),
             block_codec_config,
+            CertificateProvider::certificate_codec_config_unbounded(&archive_provider),
             retention_policy,
         )
         .await
@@ -336,7 +390,7 @@ where
         );
 
         let recovered_height = Certificates::last_index(&finalizations_by_height);
-        let recovered_floor = if let Some(height) = recovered_height {
+        let recovered_archive = if let Some(height) = recovered_height {
             Certificates::get(
                 &finalizations_by_height,
                 ArchiveIdentifier::Index(height.get()),
@@ -346,19 +400,15 @@ where
         } else {
             None
         };
-
-        let certificate_verifier = <SchemeProvider as EpochProvider>::certificate_verifier(
-            &consensus_namespace,
-            &config.output,
-        );
-        let floor_verifier = certificate_verifier
+        // The BLS orchestrator can resume from a BLS certificate. An ML-DSA
+        // tip stays on marshal as itself and resumes that engine at its view.
+        let recovered_floor = recovered_archive
             .clone()
-            .expect("threshold scheme must support epoch-independent certificates");
-        let provider = Provider::new(
-            consensus_namespace.clone(),
-            config.signer.clone(),
-            certificate_verifier,
-        );
+            .and_then(nunchi_dkg::upgrade::take_classical);
+        let ml_dsa_floor = recovered_archive
+            .as_ref()
+            .and_then(nunchi_dkg::upgrade::ml_dsa_floor);
+
         let n_coding_participants = u16::try_from(config.output.players().len())
             .expect("participant count must fit in u16");
         assert!(
@@ -370,7 +420,7 @@ where
         let (shards, shard_mailbox) = shards::Engine::new(
             context.child("shards"),
             shards::Config {
-                scheme_provider: provider.clone(),
+                scheme_provider: archive_provider.clone(),
                 blocker: config.blocker.clone(),
                 block_codec_config,
                 strategy: config.strategy.clone(),
@@ -544,7 +594,7 @@ where
         // a floor and sync QMDB directly; bootstrap nodes leave `state_sync` disabled and start
         // from genesis. Interrupted state sync resumes from its persisted floor.
         let mut plan =
-            SyncPlan::<_, Scheme, EngineVariant>::init(
+            SyncPlan::<_, nunchi_dkg::ConsensusArchive, EngineVariant>::init(
                 context.child("sync_plan"),
                 config.partition_prefix.clone(),
             )
@@ -568,9 +618,16 @@ where
             },
         );
         let state_sync_handle = state_sync.start(state_sync_network);
+        let probe_provider = commonware_consensus::simplex::scheme::either::Provider::new(
+            archive_selector(),
+            floor_provider,
+            commonware_cryptography::certificate::ConstantProvider::new(ml_dsa_verifier(
+                config.ml_dsa.as_ref(),
+            )),
+        );
         let (probe, probe_mailbox) = Probe::new(ProbeConfig {
             context: context.child("probe"),
-            provider: floor_provider,
+            provider: probe_provider,
             strategy: config.strategy.clone(),
             mailbox_size: MAILBOX_SIZE,
             blocker: config.blocker.clone(),
@@ -589,7 +646,7 @@ where
         // by the stateful actor. It is needed to resume Simplex from a QMDB
         // snapshot taken within, rather than at the start of, an epoch.
         let startup_finalization = plan.floor().cloned();
-        let certified_payloads = recovered_floor
+        let certified_payloads = recovered_archive
             .iter()
             .map(|certificate| certificate.proposal.payload.block())
             .chain(
@@ -628,18 +685,16 @@ where
             certified_payloads,
             block_state_target,
         );
-        let marshal_start = recovered_floor
-            .clone()
-            .map_or_else(
-                || plan.marshal_start(Arc::new(coded_genesis)),
-                marshal::Start::Floor,
-            );
+        let marshal_start = match recovered_archive {
+            Some(floor) => marshal::Start::Floor(floor),
+            None => plan.marshal_start(Arc::new(coded_genesis)),
+        };
         let (marshal, marshal_mailbox, marshal_floor) = MarshalActor::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
-                provider: provider.clone(),
+                provider: archive_provider.clone(),
                 epocher: FixedEpocher::new(config.epoch_length),
                 start: marshal_start,
                 partition_prefix: format!("{}_marshal", config.partition_prefix),
@@ -698,7 +753,7 @@ where
                 ),
                 marshal: marshal_mailbox.clone(),
                 shards: shard_mailbox.clone(),
-                scheme_provider: provider.clone(),
+                scheme_provider: archive_provider.clone(),
                 strategy: config.strategy.clone(),
                 epocher: FixedEpocher::new(config.epoch_length),
             },
@@ -771,6 +826,11 @@ where
                 recovered_floor,
                 startup_finalization: None,
                 startup_floor: None,
+                upgrade_epoch: config.upgrade_epoch,
+                ml_dsa,
+                ml_dsa_verifier: ml_dsa_verifier(config.ml_dsa.as_ref()),
+                ml_dsa_floor,
+                on_epoch: config.on_epoch.clone(),
             },
         );
 
@@ -943,7 +1003,12 @@ where
                 finalization.epoch(), checkpoint.epoch,
                 "state-sync finalization epoch does not match authenticated DKG checkpoint"
             );
-            self.orchestrator.set_startup_finalization(finalization);
+            if let Some(finalization) = nunchi_dkg::upgrade::ml_dsa_floor(&finalization) {
+                self.orchestrator.set_ml_dsa_floor(finalization);
+            }
+            if let Some(finalization) = nunchi_dkg::upgrade::take_classical(finalization) {
+                self.orchestrator.set_startup_finalization(finalization);
+            }
         }
         let startup_digest = if artifact.anchor_height == Height::zero() {
             self.genesis_commitment
@@ -1049,10 +1114,10 @@ fn block_state_target(
     commonware_storage::mmr::Family,
     Digest,
 > {
-    commonware_storage::qmdb::sync::Target::new(
-        block.header.state_root,
-        block.header.state_range.clone(),
-    )
+    commonware_storage::qmdb::sync::Target {
+        root: block.header.state_root,
+        range: block.header.state_range.clone(),
+    }
 }
 
 const MARSHAL_PROCESSED_KEY: U64 = U64::new(0xFF);

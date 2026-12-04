@@ -325,7 +325,7 @@ impl<E: Spawner + Clock + Storage + Metrics, C: Client> Indexer<E, C> {
     pub(crate) async fn new(
         context: E,
         client: C,
-        marshal: MarshalMailbox<crate::Scheme, crate::EngineVariant>,
+        marshal: MarshalMailbox<nunchi_dkg::ConsensusArchive, crate::EngineVariant>,
         backfiller: (queue::Queue<E, Entry>, queue::Reader<E, Entry>),
         config: Config,
     ) -> Self {

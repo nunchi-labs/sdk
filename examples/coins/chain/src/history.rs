@@ -1,7 +1,12 @@
 //! Bounded finalized-history storage for coins-chain validators.
 
-use crate::{Block, Finalization};
+use crate::Block;
 use commonware_codec::Read;
+use commonware_consensus::simplex::types::Finalization as SimplexFinalization;
+use nunchi_dkg::ConsensusArchive;
+
+pub(crate) type StoredFinalization =
+    SimplexFinalization<ConsensusArchive, crate::BlockCommitment>;
 use commonware_cryptography::sha256::Digest;
 use commonware_glue::stateful::PruneConfig;
 use commonware_runtime::{buffer::paged::CacheRef, Clock, Metrics, Spawner, Storage};
@@ -60,7 +65,7 @@ impl RetentionPolicy {
 }
 
 pub(crate) type FinalizationsArchive<E> =
-    prunable::Archive<EightCap, E, Digest, Finalization>;
+    prunable::Archive<EightCap, E, Digest, StoredFinalization>;
 pub(crate) type BlocksArchive<E> =
     prunable::Archive<EightCap, E, Digest, EngineStoredBlock<crate::Transaction, ClobExtension>>;
 
@@ -164,6 +169,7 @@ pub(crate) async fn open<E>(
     prefix: &str,
     page_cache: CacheRef,
     block_codec_config: <Block as Read>::Cfg,
+    finalization_codec_config: <StoredFinalization as Read>::Cfg,
     _policy: RetentionPolicy,
 ) -> Result<Opened<E>, HistoryError>
 where
@@ -180,8 +186,13 @@ where
     {
         *exists = partition_exists(context, partition).await?;
     }
-    let mut finalizations =
-        init_finalizations(context, &partitions, page_cache.clone()).await?;
+    let mut finalizations = init_finalizations(
+        context,
+        &partitions,
+        page_cache.clone(),
+        finalization_codec_config.clone(),
+    )
+    .await?;
     let mut blocks = init_blocks(
         context,
         &partitions,
@@ -232,7 +243,13 @@ where
         })?;
         drop(finalizations);
         drop(blocks);
-        finalizations = init_finalizations(context, &partitions, page_cache.clone()).await?;
+        finalizations = init_finalizations(
+            context,
+            &partitions,
+            page_cache.clone(),
+            finalization_codec_config.clone(),
+        )
+        .await?;
         blocks = init_blocks(context, &partitions, page_cache, block_codec_config).await?;
         write_marker(context, &partitions.metadata).await?;
 
@@ -255,6 +272,7 @@ async fn init_finalizations<E>(
     context: &E,
     partitions: &Partitions,
     page_cache: CacheRef,
+    codec_config: <StoredFinalization as Read>::Cfg,
 ) -> Result<FinalizationsArchive<E>, HistoryError>
 where
     E: Clock + Spawner + Storage + Metrics,
@@ -268,7 +286,7 @@ where
             key_page_cache: page_cache,
             value_partition: partitions.finalizations_value.clone(),
             compression: Some(3),
-            codec_config: (),
+            codec_config,
             items_per_section: PRUNABLE_ITEMS_PER_SECTION,
             key_write_buffer: WRITE_BUFFER,
             value_write_buffer: WRITE_BUFFER,
@@ -406,9 +424,15 @@ async fn reject_legacy<E: Storage>(context: &E, prefix: &str) -> Result<(), Hist
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::Read;
+    use commonware_consensus::simplex::scheme::either::Config;
     use commonware_runtime::{buffer::paged::{page_size, CacheRef}, deterministic, Runner as _};
     use commonware_utils::{NZU32, NZUsize};
     use nunchi_chain::engine::default_state_prune_config;
+
+    fn finalization_codec() -> <StoredFinalization as Read>::Cfg {
+        Config::Unresolved
+    }
 
     #[test]
     fn retention_policy_arithmetic() {
@@ -440,6 +464,7 @@ mod tests {
                 "validator",
                 page_cache.clone(),
                 (NZU32!(1), ()),
+                finalization_codec(),
                 RetentionPolicy::new(default_state_prune_config(), NZUsize!(16)).unwrap(),
             )
             .await
@@ -454,6 +479,7 @@ mod tests {
                 "validator",
                 page_cache,
                 (NZU32!(1), ()),
+                finalization_codec(),
                 RetentionPolicy::new(default_state_prune_config(), NZUsize!(16)).unwrap(),
             )
             .await
@@ -493,6 +519,7 @@ mod tests {
                 "validator",
                 page_cache,
                 (NZU32!(1), ()),
+                finalization_codec(),
                 RetentionPolicy::new(default_state_prune_config(), NZUsize!(16)).unwrap(),
             )
             .await;

@@ -2,7 +2,8 @@ use super::{
     metrics::{BlockMetricSource, LiveUploadArtifact, SharedCacheSource},
     Client, IndexerMetrics, SharedState,
 };
-use crate::{Activity, Block, Finalized, Notarized, Scheme, Seed, Seedable};
+use crate::{Activity, Block, Finalized, Notarized, Seed, Seedable};
+use nunchi_dkg::ConsensusArchive;
 use commonware_actor::Feedback;
 use commonware_consensus::{
     marshal::{core::DigestFallback, core::Mailbox as MarshalMailbox},
@@ -20,7 +21,7 @@ const UPLOAD_ATTEMPTS: u32 = 8;
 pub(crate) struct Pusher<E: Spawner + Metrics + Clock, C: Client> {
     context: Arc<E>,
     client: C,
-    marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+    marshal: MarshalMailbox<ConsensusArchive, crate::EngineVariant>,
     uploads: SharedState,
     metrics: IndexerMetrics,
 }
@@ -41,7 +42,7 @@ impl<E: Spawner + Metrics + Clock, C: Client> Pusher<E, C> {
     pub(crate) fn new(
         context: E,
         client: C,
-        marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+        marshal: MarshalMailbox<ConsensusArchive, crate::EngineVariant>,
         uploads: SharedState,
         metrics: IndexerMetrics,
     ) -> Self {

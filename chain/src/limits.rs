@@ -19,7 +19,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 /// `max_message_size` that admits every payload a DKG-backed engine sends.
 ///
-/// Commonware 2026.10 sizes each authenticated channel from this value.
+/// Commonware 2026.11 sizes each authenticated channel from this value.
 /// [`commonware_p2p::Sender::send`] panics when a payload is larger, and a peer
 /// that sends one is disconnected. The bound is the maximum of:
 ///
@@ -41,10 +41,26 @@ where
     Ext: BlockExtension + Clone + Send + Sync,
 {
     let committee = participants.get();
-    max_message_size(&[
-        orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee),
-        marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee, block_codec_config),
-        probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee),
+    // ML-DSA-65 certificates are larger than BLS threshold certificates. The
+    // cap admits both so a chain can cross the upgrade epoch without a peer
+    // disconnecting on an oversized vote.
+    let simplex = orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee)
+        .max(orchestrator::max_payload_size::<nunchi_dkg::MlDsaScheme, BlockCommitment<Tx, Ext>>(committee));
+    let marshal = marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(
+        committee,
+        block_codec_config,
+    )
+    .max(marshal::max_payload_size::<EngineVariant<Tx, Ext>, nunchi_dkg::MlDsaScheme>(
+        committee,
+        block_codec_config,
+    ));
+    let floor = probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee).max(
+        probe::max_payload_size::<EngineVariant<Tx, Ext>, nunchi_dkg::MlDsaScheme>(committee),
+    );
+    max_message_size([
+        simplex,
+        marshal,
+        floor,
         dkg::max_payload_size::<MinSig, ed25519::PublicKey>(participants),
         state_sync::max_payload_size::<mmr::Family, Digest>(max_serve_ops, max_operation_bytes),
         max_tx_bytes,

@@ -19,7 +19,9 @@ use commonware_cryptography::{
         dkg::feldman_desmedt::{deal, Output},
         primitives::{group, sharing::Mode, variant::MinSig},
     },
-    ed25519, Signer,
+    ed25519,
+    ml_dsa::{self, MlDsa65},
+    Signer,
 };
 use commonware_formatting::{from_hex, hex};
 use commonware_glue::stateful::PruneConfig;
@@ -30,7 +32,7 @@ use commonware_p2p::{
 use commonware_runtime::{
     tokio, Clock as _, Handle, Runner as _, Spawner as _, Strategizer as _, Supervisor as _,
 };
-use commonware_utils::{ordered::Set, Hostname, N3f1, NZUsize};
+use commonware_utils::{ordered::{BiMap, Set}, Hostname, N3f1, NZUsize};
 use governor::Quota;
 use nunchi_dkg::{
     ContinueOnUpdate, PeerConfig, Storage as DkgStorage, StorageKey, StorageProtector,
@@ -43,12 +45,14 @@ use nunchi_chain::engine::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fmt::{self, Display},
     fs,
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize, TryFromIntError},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tracing::{info, warn, Level};
@@ -171,6 +175,9 @@ pub struct NodeConfig {
     /// Enable one-time peer QMDB state sync for a fresh joining node.
     #[serde(default)]
     pub state_sync: bool,
+    /// ML-DSA consensus upgrade. Absent keeps BLS certificates and the classical handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeConfig>,
     /// Maximum number of marshal acknowledgements that may remain pending.
     pub max_pending_acks: NonZeroUsize,
     /// Finalized-height cadence for marshal and QMDB pruning maintenance.
@@ -300,6 +307,7 @@ impl NodeConfig {
             }
         }
         let genesis = read_genesis(self.genesis_path.as_ref())?;
+        let upgrade = decode_upgrade(self.upgrade.as_ref(), &self.peer_config.participants)?;
 
         Ok(ValidatedNodeConfig {
             config: self,
@@ -310,6 +318,7 @@ impl NodeConfig {
             role,
             prune_config,
             genesis,
+            upgrade,
         })
     }
 }
@@ -345,6 +354,44 @@ pub(crate) struct ValidatedNodeConfig {
     role: NodeRole,
     prune_config: PruneConfig,
     genesis: Option<ChainGenesis>,
+    upgrade: Option<PreparedUpgrade>,
+}
+
+/// Operator opt-in for the BLS to ML-DSA consensus upgrade.
+///
+/// Every process in the network must use the same epoch and the same committee
+/// keys. Omitting the section leaves the node on BLS and the classical handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeConfig {
+    /// First epoch whose certificates are ML-DSA-65.
+    pub epoch: u64,
+    /// Hex-encoded ML-DSA-65 certificate seed for this process.
+    pub certificate_key: String,
+    /// 32-byte hex seed for this process's hybrid handshake key.
+    pub handshake_seed: String,
+    /// Validators, and any secondary that should still dial after the upgrade.
+    ///
+    /// Every DKG validator must appear here. A name that is not a validator is
+    /// a handshake peer only. Its certificate key is not a consensus share.
+    pub participants: Vec<UpgradeParticipant>,
+}
+
+/// Public ML-DSA keys for one Ed25519 peer name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeParticipant {
+    /// Hex-encoded Ed25519 public key.
+    pub name: String,
+    /// Hex-encoded ML-DSA-65 certificate public key.
+    pub certificate: String,
+    /// Hex-encoded ML-DSA-65 handshake public key.
+    pub handshake: String,
+}
+
+struct PreparedUpgrade {
+    epoch: u64,
+    identity: nunchi_dkg::MlDsaIdentity,
+    handshake_secret: nunchi_crypto::pq::MlDsa65Secret,
+    handshake_peers: HashMap<PublicKey, nunchi_crypto::pq::MlDsa65Public>,
 }
 
 impl ValidatedNodeConfig {
@@ -669,6 +716,8 @@ pub enum Error {
         field: &'static str,
         source: commonware_codec::Error,
     },
+    #[error("invalid consensus upgrade: {0}")]
+    Upgrade(String),
     #[error("failed to build RPC module: {0}")]
     RpcBuild(#[from] nunchi_rpc::RpcBuildError),
     #[error("genesis error: {0}")]
@@ -825,6 +874,7 @@ pub fn generate_local_testnet(config: LocalTestnetConfig) -> Result<LocalTestnet
             retained_marshal_blocks: default_state_prune_config().retained_marshal_blocks,
             retained_qmdb_blocks: default_state_prune_config().retained_qmdb_blocks,
             max_block_transactions: DEFAULT_MAX_BLOCK_TRANSACTIONS,
+            upgrade: None,
         };
         node_config.write(&config_path)?;
         nodes.push(ManifestNode {
@@ -849,23 +899,11 @@ pub fn generate_local_testnet(config: LocalTestnetConfig) -> Result<LocalTestnet
     })
 }
 
-fn local_handshake(
-    signer: ed25519::PrivateKey,
-) -> commonware_stream::SakeCups<ed25519::PrivateKey, commonware_cryptography::ChaCha20Poly1305>
-{
-    use commonware_stream::{
-        cups::{self, Cups},
-        sake::{self, Sake},
-    };
-    Cups::<_, commonware_cryptography::ChaCha20Poly1305>::new(
-        Sake {
-            signer,
-            synchrony_bound: std::time::Duration::from_secs(5),
-            max_handshake_age: std::time::Duration::from_secs(10),
-            version: sake::Version::V1,
-        },
-        cups::Version::V1,
-    )
+fn local_handshake(signer: ed25519::PrivateKey) -> nunchi_crypto::pq::ValidatorCups {
+    // Epoch u64::MAX stays on SAKE V1. A deployment that wants the hybrid
+    // handshake builds `UpgradingHandshake::post_quantum` and calls
+    // `observe_epoch` as consensus advances.
+    nunchi_crypto::pq::classical_cups(signer)
 }
 
 fn channel_quota(rate_per_second: u32) -> Quota {
@@ -995,6 +1033,7 @@ async fn start_node(
         role,
         prune_config,
         genesis,
+        upgrade,
     } = validated;
     let max_participants = NonZeroU32::new(config.peer_config.max_participants_per_round())
         .expect("validated participant schedule is non-empty");
@@ -1051,8 +1090,21 @@ async fn start_node(
             "raising discovery max_message_size to the component payload bound"
         );
     }
+    let upgrade_epoch = upgrade.as_ref().map(|upgrade| upgrade.epoch).unwrap_or(u64::MAX);
+    let handshake = match &upgrade {
+        Some(upgrade) => nunchi_crypto::pq::ValidatorCups::new(
+            nunchi_crypto::pq::UpgradingHandshake::post_quantum(
+                private_key.clone(),
+                upgrade.handshake_secret.clone(),
+                upgrade.handshake_peers.clone(),
+                upgrade.epoch,
+            ),
+        ),
+        None => local_handshake(private_key.clone()),
+    };
+    let epoch_handshake = handshake.clone();
     let p2p_config = discovery::Config::local(
-        local_handshake(private_key.clone()),
+        handshake,
         NAMESPACE,
         config.listen_address,
         config.dialable_address.clone(),
@@ -1061,8 +1113,11 @@ async fn start_node(
         max_message_size,
         NZUsize!(1_000),
     );
-    let (mut network, mut oracle) = Network::new(context.child("network"), p2p_config);
-    oracle.track(
+    let (mut network, oracle) = Network::new(context.child("network"), p2p_config);
+    // Epoch u64::MAX registers SAKE for every epoch. A configured upgrade
+    // registers the hybrid suite from that epoch on.
+    let mut manager = nunchi_crypto::pq::SuiteManager::new(oracle.clone(), upgrade_epoch);
+    manager.track(
         0,
         commonware_p2p::TrackedPeers::new(
             config.peer_config.participants.clone(),
@@ -1104,7 +1159,7 @@ async fn start_node(
     }
     let engine_config: EngineConfig<_, _, _> = EngineConfig {
         blocker: oracle.clone(),
-        manager: oracle.clone(),
+        manager: manager.clone(),
         partition_prefix: config.name.clone(),
         signer: private_key,
         dkg_storage_key,
@@ -1132,6 +1187,11 @@ async fn start_node(
             max_payload_bytes: config.indexer_spool_max_payload_bytes,
             max_age: Duration::from_secs(config.indexer_spool_max_age_seconds),
         },
+        upgrade_epoch,
+        ml_dsa: upgrade.map(|upgrade| upgrade.identity),
+        on_epoch: Some(Arc::new(move |epoch| {
+            epoch_handshake.observe_epoch(epoch)
+        })),
     };
     let dkg_callback: Box<dyn UpdateCallBack<MinSig, PublicKey>> = ContinueOnUpdate::boxed();
 
@@ -1280,6 +1340,80 @@ fn read_genesis(path: Option<&PathBuf>) -> Result<Option<ChainGenesis>, Error> {
         .map_err(Error::Genesis)
 }
 
+fn decode_upgrade(
+    upgrade: Option<&UpgradeConfig>,
+    validators: &Set<PublicKey>,
+) -> Result<Option<PreparedUpgrade>, Error> {
+    let Some(upgrade) = upgrade else {
+        return Ok(None);
+    };
+    if upgrade.epoch == u64::MAX {
+        return Err(Error::Upgrade(
+            "omit the upgrade section to stay on BLS; epoch u64::MAX is the disabled sentinel"
+                .to_string(),
+        ));
+    }
+    if upgrade.participants.is_empty() {
+        return Err(Error::Upgrade(
+            "participants must name every validator".to_string(),
+        ));
+    }
+    let signing_key = decode_unit::<ml_dsa::PrivateKey<MlDsa65>>(
+        &upgrade.certificate_key,
+        "upgrade.certificate_key",
+    )?;
+    let seed = decode_hex(&upgrade.handshake_seed, "upgrade.handshake_seed")?;
+    let seed: [u8; 32] = seed.try_into().map_err(|_| {
+        Error::Upgrade("handshake_seed must be 32 bytes".to_string())
+    })?;
+    let handshake_secret = nunchi_crypto::pq::MlDsa65Secret::from_bytes(seed);
+    let mut certificate_pairs = Vec::with_capacity(validators.len());
+    let mut handshake_peers = HashMap::with_capacity(upgrade.participants.len());
+    for participant in &upgrade.participants {
+        let name = decode_unit::<PublicKey>(&participant.name, "upgrade.participants.name")?;
+        let certificate = decode_unit::<ml_dsa::PublicKey<MlDsa65>>(
+            &participant.certificate,
+            "upgrade.participants.certificate",
+        )?;
+        let handshake = decode_hex(&participant.handshake, "upgrade.participants.handshake")?;
+        let handshake = nunchi_crypto::pq::MlDsa65Public::from_bytes(&handshake).map_err(|_| {
+            Error::Upgrade(format!(
+                "handshake public key for {name} is not an ML-DSA-65 key"
+            ))
+        })?;
+        // Secondaries are listed so they can complete the hybrid handshake.
+        // Putting them in the certificate committee would give them a vote
+        // and change the quorum.
+        if validators.position(&name).is_some() {
+            certificate_pairs.push((name.clone(), certificate));
+        }
+        if handshake_peers.insert(name, handshake).is_some() {
+            return Err(Error::Upgrade(
+                "upgrade participants name the same Ed25519 key twice".to_string(),
+            ));
+        }
+    }
+    for validator in validators {
+        if !handshake_peers.contains_key(validator) {
+            return Err(Error::Upgrade(format!(
+                "validator {validator} has no ML-DSA keys"
+            )));
+        }
+    }
+    let participants = BiMap::try_from(certificate_pairs).map_err(|_| {
+        Error::Upgrade("upgrade participants must have distinct ML-DSA certificate keys".to_string())
+    })?;
+    Ok(Some(PreparedUpgrade {
+        epoch: upgrade.epoch,
+        identity: nunchi_dkg::MlDsaIdentity {
+            signing_key,
+            participants,
+        },
+        handshake_secret,
+        handshake_peers,
+    }))
+}
+
 pub(crate) fn decode_unit<T>(value: &str, field: &'static str) -> Result<T, Error>
 where
     T: DecodeExt<()>,
@@ -1336,5 +1470,54 @@ mod tests {
                 .get(),
             MAX_CHANNEL_RATE_PER_SECOND
         );
+    }
+
+    #[test]
+    fn a_secondary_stays_out_of_the_ml_dsa_committee() {
+        let validator_name = ed25519::PrivateKey::from_seed(1).public_key();
+        let secondary_name = ed25519::PrivateKey::from_seed(2).public_key();
+        let validator_cert = ml_dsa::PrivateKey::<MlDsa65>::from_seed(1);
+        let secondary_cert = ml_dsa::PrivateKey::<MlDsa65>::from_seed(2);
+        let participant = |name: &PublicKey, certificate: &ml_dsa::PrivateKey<MlDsa65>, seed| {
+            let handshake = nunchi_crypto::pq::MlDsa65Secret::from_seed(seed).public_key();
+            UpgradeParticipant {
+                name: encode(name),
+                certificate: encode(&certificate.public_key()),
+                handshake: hex(&handshake.to_bytes()),
+            }
+        };
+        let upgrade = UpgradeConfig {
+            epoch: 3,
+            certificate_key: encode(&validator_cert),
+            handshake_seed: hex(&[1u8; 32]),
+            participants: vec![
+                participant(&validator_name, &validator_cert, 1),
+                participant(&secondary_name, &secondary_cert, 2),
+            ],
+        };
+        let validators = Set::from_iter_dedup([validator_name.clone()]);
+        let prepared = decode_upgrade(Some(&upgrade), &validators)
+            .expect("upgrade config")
+            .expect("prepared upgrade");
+        assert_eq!(prepared.identity.participants.len(), 1);
+        assert!(prepared
+            .identity
+            .participants
+            .get_value(&validator_name)
+            .is_some());
+        assert!(prepared
+            .identity
+            .participants
+            .get_value(&secondary_name)
+            .is_none());
+        assert!(prepared.handshake_peers.contains_key(&secondary_name));
+        assert!(prepared.identity.signing_scheme(b"ns").is_some());
+
+        let mut secondary = upgrade;
+        secondary.certificate_key = encode(&secondary_cert);
+        let prepared = decode_upgrade(Some(&secondary), &validators)
+            .expect("secondary config")
+            .expect("prepared upgrade");
+        assert!(prepared.identity.signing_scheme(b"ns").is_none());
     }
 }

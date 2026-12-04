@@ -14,7 +14,8 @@ use jsonrpsee::{
     proc_macros::rpc,
 };
 use nunchi_chain::SharedAppliedHeight;
-use nunchi_dkg::{Finalization, Scheme};
+use commonware_cryptography::certificate::Scheme;
+use nunchi_dkg::Finalization;
 use nunchi_rpc::{decode_hex, encode_hex, module_error, RpcRouter};
 use serde::{Deserialize, Serialize};
 
@@ -33,11 +34,13 @@ pub trait LocalFinalizations: Clone + Send + Sync + 'static {
 }
 
 #[async_trait]
-impl<V> LocalFinalizations for MarshalMailbox<Scheme, V>
+impl<S, V> LocalFinalizations for MarshalMailbox<S, V>
 where
+    S: Scheme + Clone + Send + Sync + 'static,
     V: Variant + Clone + Send + Sync + 'static,
+    V::Commitment: Send,
 {
-    type Certificate = nunchi_dkg::Finalization<V::Commitment>;
+    type Certificate = commonware_consensus::simplex::types::Finalization<S, V::Commitment>;
 
     async fn latest_height(&self) -> Option<u64> {
         self.get_info(Identifier::Latest)

@@ -21,7 +21,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{sha256::Digest, Hasher, Sha256};
 use commonware_glue::stateful::db::{
-    any::{AnyMerkleized, AnyUnmerkleized},
+    qmdb::{Merkleized as GlueMerkleized, Unmerkleized as GlueUnmerkleized},
     ManagedDb as _, Shared, Unmerkleized as _,
 };
 use commonware_parallel::Sequential;
@@ -31,19 +31,23 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     index::unordered::Index as UnorderedIndex,
-    journal::contiguous::variable::Config as JournalConfig,
-    journal::contiguous::variable::Journal as VariableJournal,
-    merkle::{full::Config as MerkleConfig, Location, Proof},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::variable::Config as JournalConfig,
+        contiguous::variable::Journal as VariableJournal,
+    },
+    merkle::{Location, Proof},
     mmr::Family,
     qmdb::{
         any::{
             batch::Slot,
-            unordered::variable::{Db as AnyDb, Operation as AnyOperation, Update as AnyUpdate},
-            VariableConfig,
+            unordered::variable::{
+                Config as VariableConfig, Db as AnyDb, Operation as AnyOperation,
+                Update as AnyUpdate,
+            },
         },
-        floor::Proportional,
         sync::Target,
-        verify_proof, Error as QmdbError,
+        Error as QmdbError, ProofExt as _,
     },
     translator::TwoCap,
     Context,
@@ -201,10 +205,8 @@ pub type QmdbDatabaseSet<E> = Shared<QmdbBackend<E>>;
 pub fn shared_database<E: Context>(db: QmdbBackend<E>) -> QmdbDatabaseSet<E> {
     Shared::new("stateful.db", db)
 }
-pub type QmdbUnmerkleized<E> =
-    AnyUnmerkleized<Family, E, QmdbJournal<E>, QmdbIndex, Sha256, QmdbUpdate, Sequential>;
-pub type QmdbMerkleized<E> =
-    AnyMerkleized<Family, E, QmdbJournal<E>, QmdbIndex, Sha256, QmdbUpdate, Sequential>;
+pub type QmdbUnmerkleized<E> = GlueUnmerkleized<QmdbBackend<E>>;
+pub type QmdbMerkleized<E> = GlueMerkleized<QmdbBackend<E>>;
 
 fn backend_err(err: QmdbError<Family>) -> StateError {
     StateError::Backend(err.to_string())
@@ -229,7 +231,7 @@ pub fn max_qmdb_operation_bytes() -> usize {
     let value = MAX_STATE_VALUE_SIZE.encode_size() + MAX_STATE_VALUE_SIZE;
     // `Operation::Update`: tag, digest key, variable value.
     let update = 1 + Digest::SIZE + value;
-    // `Operation::CommitFloor`: tag, `Option<Vec<u8>>`, inactivity floor.
+    // `Operation::Commit`: tag, `Option<Vec<u8>>`, inactivity floor.
     let commit = 1 + (1 + value) + Location::<Family>::new(u64::MAX).encode_size();
     update.max(commit)
 }
@@ -267,16 +269,15 @@ impl<E: Context + Spawner> QmdbState<E> {
     /// Build the QMDB configuration with a caller-provided page cache.
     pub fn config_with_page_cache(partition: &str, page_cache: CacheRef) -> QmdbConfig {
         VariableConfig {
-            merkle_config: MerkleConfig {
-                journal_partition: format!("{partition}-merkle-journal"),
-                metadata_partition: format!("{partition}-merkle-metadata"),
-                items_per_blob: NZU64!(4096),
-                write_buffer: NZUsize!(65536),
+            merkle: MerkleConfig {
+                // Frontier only. The operations log below is the source of truth, and
+                // opening the database rebuilds this frontier from that log.
+                partition: format!("{partition}-merkle-frontier"),
+                resident_height: Default::default(),
                 replay_buffer: NZUsize!(65536),
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
             },
-            journal_config: JournalConfig {
+            log: JournalConfig {
                 partition: format!("{partition}-log-journal"),
                 items_per_section: NZU64!(4096),
                 compression: None,
@@ -290,7 +291,8 @@ impl<E: Context + Spawner> QmdbState<E> {
             // Matches commonware's sync examples (`1 << 16`).
             init_cache: Some(NZUsize!(1 << 16)),
             init_buffer: NZUsize!(1 << 21),
-            init_concurrency: (),
+            // One task keeps initialization on the caller. A larger value fans the log scan out.
+            init_concurrency: NZUsize!(1),
         }
     }
 
@@ -356,14 +358,13 @@ impl<E: Context + Spawner> CommitState for QmdbState<E> {
             let keys: Vec<Digest> = overlay.keys().copied().collect();
             let key_refs: Vec<&Digest> = keys.iter().collect();
             let staged = match db.new_batch().stage(&key_refs, &db).await {
-                Ok(staged) => staged,
+                Ok((staged, _values)) => staged,
                 Err(err) => {
                     self.overlay = overlay;
                     self.db = Some(db);
                     return Err(backend_err(err));
                 }
             };
-            let (_values, staged) = staged;
             let slots = keys
                 .iter()
                 .map(|key| match overlay[key].clone() {
@@ -371,11 +372,7 @@ impl<E: Context + Spawner> CommitState for QmdbState<E> {
                     None => Slot::Delete,
                 })
                 .collect();
-            let mut policy = Proportional;
-            let merkleized = match staged
-                .merkleize(slots, Vec::new(), None, &db, &mut policy)
-                .await
-            {
+            let merkleized = match staged.merkleize(slots, Vec::new(), &db).await {
                 Ok(merkleized) => merkleized,
                 Err(err) => {
                     self.overlay = overlay;
@@ -487,12 +484,9 @@ impl<E: Context + Spawner> QmdbState<E> {
 /// Standalone (no database handle), so a remote verifier can check a proof against a state root it
 /// obtained elsewhere (for example a finalized foreign block).
 pub fn verify_state_proof(proof: &StateProof, root: &Digest) -> bool {
-    verify_proof::<Sha256, Family, QmdbOperation>(
-        &proof.proof,
-        proof.start,
-        &proof.operations,
-        root,
-    )
+    proof
+        .proof
+        .verify::<Sha256, QmdbOperation>(proof.start, &proof.operations, root)
 }
 
 /// Verify that `proof` is committed by `root` and authenticates an update writing `value` to `key`.
@@ -563,12 +557,12 @@ impl Read for StateProof {
 ///
 /// Mutations accumulate in [`QmdbBatch::pending`] so [`QmdbBatch::merkleize`] can use the
 /// staged read-then-write path (location reuse) instead of write-then-merkleize.
-pub struct QmdbBatch<E: Context> {
+pub struct QmdbBatch<E: Context + Spawner> {
     inner: Option<QmdbUnmerkleized<E>>,
     pending: BTreeMap<Digest, Option<Vec<u8>>>,
 }
 
-impl<E: Context> QmdbBatch<E> {
+impl<E: Context + Spawner> QmdbBatch<E> {
     pub fn new(inner: QmdbUnmerkleized<E>) -> Self {
         Self {
             inner: Some(inner),
@@ -590,7 +584,7 @@ impl<E: Context> QmdbBatch<E> {
         let pending = std::mem::take(&mut self.pending);
         let keys: Vec<Digest> = pending.keys().copied().collect();
         let key_refs: Vec<&Digest> = keys.iter().collect();
-        let (_values, staged) = batch.stage(&key_refs).await.map_err(backend_err)?;
+        let (staged, _values) = batch.stage(&key_refs).await.map_err(backend_err)?;
         let slots = keys
             .iter()
             .map(|key| match pending[key].clone() {
@@ -609,7 +603,7 @@ impl<E: Context> QmdbBatch<E> {
     }
 }
 
-impl<E: Context> StateStore for QmdbBatch<E> {
+impl<E: Context + Spawner> StateStore for QmdbBatch<E> {
     async fn get(&self, key: &Digest) -> Result<Option<Vec<u8>>, StateError> {
         if let Some(staged) = self.pending.get(key) {
             return Ok(staged.clone());

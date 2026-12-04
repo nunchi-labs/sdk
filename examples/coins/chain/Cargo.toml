@@ -3,6 +3,7 @@ name = "nunchi-coins-chain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "A demo blockchain that executes the Nunchi coins module, used for coin-operation integration tests."
 publish = false
 
@@ -16,7 +17,7 @@ nunchi-bridge = { workspace = true }
 nunchi-chain = { workspace = true }
 nunchi-clob = { workspace = true }
 nunchi-common = { workspace = true }
-nunchi-crypto = { workspace = true }
+nunchi-crypto = { workspace = true, features = ["pq"] }
 nunchi-dkg = { workspace = true }
 nunchi-mempool = { workspace = true }
 nunchi-oracle = { workspace = true }

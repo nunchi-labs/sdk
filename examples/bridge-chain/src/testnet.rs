@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Display},
     fs,
+    sync::Arc,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize, TryFromIntError},
     path::{Path, PathBuf},
@@ -613,23 +614,8 @@ fn write_chain(
     Ok(())
 }
 
-fn local_handshake(
-    signer: ed25519::PrivateKey,
-) -> commonware_stream::SakeCups<ed25519::PrivateKey, commonware_cryptography::ChaCha20Poly1305>
-{
-    use commonware_stream::{
-        cups::{self, Cups},
-        sake::{self, Sake},
-    };
-    Cups::<_, commonware_cryptography::ChaCha20Poly1305>::new(
-        Sake {
-            signer,
-            synchrony_bound: std::time::Duration::from_secs(5),
-            max_handshake_age: std::time::Duration::from_secs(10),
-            version: sake::Version::V1,
-        },
-        cups::Version::V1,
-    )
+fn local_handshake(signer: ed25519::PrivateKey) -> nunchi_crypto::pq::ValidatorCups {
+    nunchi_crypto::pq::classical_cups(signer)
 }
 
 fn channel_quota(rate_per_second: u32) -> Quota {
@@ -789,8 +775,10 @@ async fn start_node(
             "raising discovery max_message_size to the component payload bound"
         );
     }
+    let handshake = local_handshake(private_key.clone());
+    let epoch_handshake = handshake.clone();
     let p2p_config = discovery::Config::local(
-        local_handshake(private_key.clone()),
+        handshake,
         config.namespace.as_bytes(),
         config.listen_address,
         config.dialable_address.clone(),
@@ -799,8 +787,10 @@ async fn start_node(
         max_message_size,
         commonware_utils::NZUsize!(1_000),
     );
-    let (mut network, mut oracle) = Network::new(context.child("network"), p2p_config);
-    oracle.track(0, config.peer_config.participants.clone());
+    let (mut network, oracle) = Network::new(context.child("network"), p2p_config);
+    // Epoch u64::MAX keeps SAKE. The coins node config is what opts a deployment in.
+    let mut manager = nunchi_crypto::pq::SuiteManager::new(oracle.clone(), u64::MAX);
+    manager.track(0, config.peer_config.participants.clone());
 
     let channel_rate = channel_quota(config.networking.channel_rate_per_second);
     let mut register = |channel| network.register(channel, channel_rate);
@@ -816,7 +806,7 @@ async fn start_node(
 
     let engine_config: EngineConfig<_, _, _> = EngineConfig {
         blocker: oracle.clone(),
-        manager: oracle.clone(),
+        manager: manager.clone(),
         namespace: config.namespace.as_bytes().to_vec(),
         partition_prefix: config.name.clone(),
         blocks_freezer_table_initial_size: FREEZER_TABLE_INITIAL_SIZE,
@@ -837,6 +827,9 @@ async fn start_node(
         pool_config,
         bridge: bridge_mailbox,
         bridge_handle,
+        upgrade_epoch: u64::MAX,
+        ml_dsa: None,
+        on_epoch: Some(Arc::new(move |epoch| epoch_handshake.observe_epoch(epoch))),
     };
 
     let resolver_config = marshal::resolver::p2p::Config {

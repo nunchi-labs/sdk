@@ -2,6 +2,9 @@ commonware_macros::stability_scope!(ALPHA {
 use commonware_codec::{EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{ed25519, secp256r1, Signer as _, Verifier as _};
 
+#[cfg(feature = "pq")]
+pub mod pq;
+
 #[cfg(test)]
 mod tests;
 

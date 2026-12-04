@@ -22,6 +22,12 @@ pub type Context<D = Digest> = CContext<D, PublicKey>;
 pub type ThresholdScheme<V> =
     simplex::scheme::bls12381_threshold::vrf::Scheme<ed25519::PublicKey, V>;
 pub type EdScheme = simplex::scheme::ed25519::Scheme;
+/// BLS12-381 MinSig threshold certificates.
+///
+/// This is the scheme the DKG orchestrator signs with before the upgrade
+/// epoch. From that epoch on it signs [`crate::upgrade::MlDsaScheme`], and
+/// marshal holds both in [`crate::upgrade::ConsensusArchive`]. An upgrade
+/// epoch of `u64::MAX` never leaves this scheme.
 pub type Scheme = ThresholdScheme<MinSig>;
 pub type Seed = simplex::scheme::bls12381_threshold::vrf::Seed<MinSig>;
 pub use simplex::scheme::bls12381_threshold::vrf::Seedable;

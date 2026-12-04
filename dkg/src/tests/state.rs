@@ -195,7 +195,7 @@ where
     E: Clock + RuntimeStorage + Metrics,
 {
     let page_cache = CacheRef::new(page_size(1 << 12), NZUsize!(1 << 13));
-    let msgs = SVJournal::init(
+    let mut replay = SVJournal::init(
         context,
         SVConfig {
             partition: format!("{partition}_msgs"),
@@ -203,14 +203,12 @@ where
             codec_config: RangeCfg::from(..),
             page_cache,
             write_buffer: NZUsize!(1 << 12),
+            replay_buffer: NZUsize!(1 << 20),
         },
+        ReadOptions::default(),
     )
     .await
     .expect("journal init should succeed");
-    let mut replay = msgs
-        .replay(0, 0, NZUsize!(1 << 20), ReadOptions::default())
-        .await
-        .expect("journal replay should start");
     while let Some(result) = replay.next().await {
         result.expect("journal replay should succeed");
     }

@@ -3,6 +3,7 @@ name = "nunchi-bridge-chain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "A minimal bridge-extension chain example for Nunchi."
 publish = false
 
@@ -11,6 +12,7 @@ workspace = true
 
 [dependencies]
 nunchi-bridge = { workspace = true }
+nunchi-crypto = { workspace = true, features = ["pq"] }
 nunchi-chain = { workspace = true }
 nunchi-common = { workspace = true }
 nunchi-dkg = { workspace = true }
