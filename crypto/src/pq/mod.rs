@@ -16,8 +16,10 @@
 //! records the consensus epoch, and the node refuses a suite that epoch does
 //! not accept. The epoch before the upgrade and the upgrade epoch accept
 //! both. `upgrade_epoch == u64::MAX` accepts only SAKE. [`suite::SuiteManager`]
-//! registers the hybrid suite for epochs at and after the upgrade, and SAKE
-//! before it.
+//! registers the hybrid suite underneath SAKE before the upgrade, so a node
+//! that has not switched still accepts a hybrid dial. From the upgrade epoch
+//! on it registers the hybrid suite, and SAKE stays acceptable until discovery
+//! evicts the last classical peer set.
 //!
 //! # What stayed classical
 //!
@@ -75,7 +77,7 @@ pub use handshake::{
     classical_cups, Error as HandshakeError, HandshakeSuite, UpgradingHandshake, ValidatorCups,
 };
 pub use identity::{IdentityError, MlDsa65Public, MlDsa65Secret, MlDsa65Signature};
-pub use suite::{suite_for_epoch, SuiteManager};
+pub use suite::{dial_set_id, peer_sets_for_epoch, suite_for_epoch, EpochPeerSets, SuiteManager};
 
 #[cfg(test)]
 mod tests;

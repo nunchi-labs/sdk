@@ -390,17 +390,25 @@ where
         );
 
         let recovered_height = Certificates::last_index(&finalizations_by_height);
-        let recovered_floor = if let Some(height) = recovered_height {
+        let recovered_archive = if let Some(height) = recovered_height {
             Certificates::get(
                 &finalizations_by_height,
                 ArchiveIdentifier::Index(height.get()),
             )
             .await
             .expect("failed to read recovered finalization floor")
-            .and_then(nunchi_dkg::upgrade::take_classical)
         } else {
             None
         };
+        // The BLS orchestrator can resume from a BLS certificate. An ML-DSA
+        // tip stays on marshal as itself, and its parent digest anchors the
+        // next ML-DSA engine.
+        let recovered_floor = recovered_archive
+            .clone()
+            .and_then(nunchi_dkg::upgrade::take_classical);
+        let ml_dsa_parent = recovered_archive
+            .as_ref()
+            .and_then(nunchi_dkg::upgrade::ml_dsa_parent);
 
         let n_coding_participants = u16::try_from(config.output.players().len())
             .expect("participant count must fit in u16");
@@ -639,7 +647,7 @@ where
         // by the stateful actor. It is needed to resume Simplex from a QMDB
         // snapshot taken within, rather than at the start of, an epoch.
         let startup_finalization = plan.floor().cloned();
-        let certified_payloads = recovered_floor
+        let certified_payloads = recovered_archive
             .iter()
             .map(|certificate| certificate.proposal.payload.block())
             .chain(
@@ -678,8 +686,8 @@ where
             certified_payloads,
             block_state_target,
         );
-        let marshal_start = match recovered_floor.clone() {
-            Some(floor) => marshal::Start::Floor(nunchi_dkg::upgrade::lift_finalization(floor)),
+        let marshal_start = match recovered_archive {
+            Some(floor) => marshal::Start::Floor(floor),
             None => plan.marshal_start(Arc::new(coded_genesis)),
         };
         let (marshal, marshal_mailbox, marshal_floor) = MarshalActor::init(
@@ -821,6 +829,8 @@ where
                 startup_floor: None,
                 upgrade_epoch: config.upgrade_epoch,
                 ml_dsa,
+                ml_dsa_verifier: ml_dsa_verifier(config.ml_dsa.as_ref()),
+                ml_dsa_parent,
                 on_epoch: config.on_epoch.clone(),
             },
         );
@@ -994,6 +1004,9 @@ where
                 finalization.epoch(), checkpoint.epoch,
                 "state-sync finalization epoch does not match authenticated DKG checkpoint"
             );
+            if let Some((epoch, digest)) = nunchi_dkg::upgrade::ml_dsa_parent(&finalization) {
+                self.orchestrator.set_ml_dsa_parent(epoch, digest);
+            }
             if let Some(finalization) = nunchi_dkg::upgrade::take_classical(finalization) {
                 self.orchestrator.set_startup_finalization(finalization);
             }

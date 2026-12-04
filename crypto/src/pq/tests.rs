@@ -1,5 +1,6 @@
 use super::{
-    accepts_era, classical_cups, dial_era, suite_for_epoch, CertificateSuite, EpochCryptography,
+    accepts_era, classical_cups, dial_era, dial_set_id, peer_sets_for_epoch, suite_for_epoch,
+    CertificateSuite, EpochCryptography,
     HandshakeEra, HandshakeSuite, MlDsa65Secret, UpgradingHandshake,
 };
 use super::HandshakeError as Error;
@@ -347,4 +348,21 @@ fn handshake_suite_follows_the_upgrade_epoch() {
     assert_eq!(suite_for_epoch(2, 1), HandshakeSuite::Classical);
     assert_eq!(suite_for_epoch(2, 2), HandshakeSuite::Hybrid);
     assert_eq!(suite_for_epoch(2, 3), HandshakeSuite::Hybrid);
+
+    let off = peer_sets_for_epoch(u64::MAX, 3);
+    assert_eq!(off.first, (3, HandshakeSuite::Classical));
+    assert_eq!(off.second, None);
+    assert_eq!(dial_set_id(u64::MAX, 3), 3);
+
+    // The older set is hybrid and the newer set is SAKE, so the epoch dials
+    // SAKE and still accepts a hybrid dial from a node that has switched.
+    let before = peer_sets_for_epoch(2, 1);
+    assert_eq!(before.first, (2, HandshakeSuite::Hybrid));
+    assert_eq!(before.second, Some((3, HandshakeSuite::Classical)));
+    assert_eq!(dial_set_id(2, 1), 3);
+
+    let upgraded = peer_sets_for_epoch(2, 2);
+    assert_eq!(upgraded.first, (4, HandshakeSuite::Hybrid));
+    assert_eq!(upgraded.second, None);
+    assert_eq!(dial_set_id(2, 2), 4);
 }

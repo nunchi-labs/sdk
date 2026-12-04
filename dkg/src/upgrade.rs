@@ -27,7 +27,7 @@ use commonware_consensus::{
         types::{Activity, Finalization, Notarization},
     },
     types::Epoch,
-    Reporter,
+    Epochable, Reporter,
 };
 use commonware_cryptography::{
     certificate, ed25519,
@@ -206,8 +206,9 @@ pub struct MlDsaIdentity {
 impl MlDsaIdentity {
     /// Signing scheme for `namespace` when `signing_key` is in `participants`.
     ///
-    /// A process that only verifies, such as a secondary, gets `None` and follows
-    /// the epoch without voting.
+    /// A process that only verifies, such as a secondary, gets `None`. The
+    /// orchestrator still starts the epoch on [`Self::verifier`], so it
+    /// registers its channels and reports certificates without voting.
     pub fn signing_scheme(&self, namespace: &[u8]) -> Option<MlDsaScheme> {
         MlDsaScheme::signer(
             namespace,
@@ -296,6 +297,20 @@ pub fn lift_finalization<D: Digest>(
     }
 }
 
+/// Parent of an ML-DSA finalization.
+///
+/// The BLS orchestrator floor cannot hold this certificate. The epoch and the
+/// finalized block's digest are enough for the next ML-DSA engine to anchor
+/// on it. A BLS finalization returns `None`.
+pub fn ml_dsa_parent<D: Digest + Copy>(
+    finalization: &Finalization<ConsensusArchive, D>,
+) -> Option<(Epoch, D)> {
+    match &finalization.certificate {
+        either::Certificate::Right(_) => Some((finalization.epoch(), finalization.proposal.payload)),
+        either::Certificate::Left(_) => None,
+    }
+}
+
 /// Returns the BLS finalization inside `finalization`.
 ///
 /// An ML-DSA finalization has no BLS certificate, and the result is `None`.
@@ -341,7 +356,6 @@ mod tests {
     use commonware_consensus::{
         simplex::types::{Finalize, Proposal},
         types::{Round, View},
-        Epochable as _,
     };
     use commonware_cryptography::{
         bls12381::{
@@ -494,5 +508,25 @@ mod tests {
 
         // Recording an epoch again on the same side is accepted.
         plan.name(&schedule, Epoch::new(1));
+    }
+
+    #[test]
+    fn a_verifier_does_not_vote() {
+        use commonware_cryptography::certificate::Scheme as _;
+
+        let committee = MlDsaCommittee::from_seeds(0..1);
+        let name = ed25519::PrivateKey::from_seed(0).public_key();
+        let identity = committee
+            .identity(&name)
+            .expect("seed 0 is in the committee");
+        assert!(identity.verifier(NAMESPACE).me().is_none());
+        assert!(identity.signing_scheme(NAMESPACE).unwrap().me().is_some());
+
+        let secondary = MlDsaIdentity {
+            signing_key: MlDsaKey::from_seed(9),
+            participants: identity.participants.clone(),
+        };
+        assert!(secondary.signing_scheme(NAMESPACE).is_none());
+        assert!(secondary.verifier(NAMESPACE).me().is_none());
     }
 }

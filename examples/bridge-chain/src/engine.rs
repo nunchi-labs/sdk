@@ -393,7 +393,7 @@ where
         .expect("failed to initialize finalized blocks archive");
         info!(elapsed = ?start.elapsed(), "restored finalized blocks archive");
 
-        let recovered_floor = if let Some(height) = Certificates::last_index(&finalizations_by_height)
+        let recovered_archive = if let Some(height) = Certificates::last_index(&finalizations_by_height)
         {
             Certificates::get(
                 &finalizations_by_height,
@@ -401,10 +401,15 @@ where
             )
             .await
             .expect("failed to read recovered finalization floor")
-            .and_then(nunchi_dkg::upgrade::take_classical)
         } else {
             None
         };
+        let recovered_floor = recovered_archive
+            .clone()
+            .and_then(nunchi_dkg::upgrade::take_classical);
+        let ml_dsa_parent = recovered_archive
+            .as_ref()
+            .and_then(nunchi_dkg::upgrade::ml_dsa_parent);
 
         let n_coding_participants = u16::try_from(config.output.players().len())
             .expect("participant count must fit in u16");
@@ -523,8 +528,8 @@ where
                 .expect("state-sync floor probe stopped");
             plan = plan.set_floor(floor).await;
         }
-        let marshal_start = match recovered_floor.clone() {
-            Some(floor) => marshal::Start::Floor(nunchi_dkg::upgrade::lift_finalization(floor)),
+        let marshal_start = match recovered_archive {
+            Some(floor) => marshal::Start::Floor(floor),
             None => plan.marshal_start(std::sync::Arc::new(coded_genesis)),
         };
         let (marshal, marshal_mailbox, marshal_floor) = MarshalActor::init(
@@ -617,6 +622,8 @@ where
                 startup_floor: None,
                 upgrade_epoch: config.upgrade_epoch,
                 ml_dsa,
+                ml_dsa_verifier: ml_dsa_verifier(config.ml_dsa.as_ref()),
+                ml_dsa_parent,
                 on_epoch: config.on_epoch.clone(),
             },
         );

@@ -197,8 +197,16 @@ where
     pub upgrade_epoch: u64,
     /// ML-DSA scheme this validator signs with once `upgrade_epoch` is reached.
     ///
-    /// Required when `upgrade_epoch` is not `u64::MAX`.
+    /// `None` still enters the epoch. The engine then uses `ml_dsa_verifier`
+    /// and does not vote.
     pub ml_dsa: Option<crate::MlDsaScheme>,
+    /// Verifier for ML-DSA epochs. A process whose key is not in the committee
+    /// uses this instead of `ml_dsa`, so it still registers channels and
+    /// reports finalizations.
+    pub ml_dsa_verifier: crate::MlDsaScheme,
+    /// Parent block of an ML-DSA epoch recovered from the archive or from a
+    /// state-sync anchor. The BLS floor fields cannot store that certificate.
+    pub ml_dsa_parent: Option<(Epoch, V::Commitment)>,
     /// Called with the epoch as the engine for that epoch starts.
     ///
     /// The handshake uses this to move to the hybrid suite on the same epoch.
@@ -274,6 +282,8 @@ where
     startup_floor: Option<StartupFloor<V::Commitment>>,
     upgrade_epoch: u64,
     ml_dsa: Option<crate::MlDsaScheme>,
+    ml_dsa_verifier: crate::MlDsaScheme,
+    ml_dsa_parent: Option<(Epoch, V::Commitment)>,
     on_epoch: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     page_cache_ref: CacheRef,
 
@@ -353,6 +363,8 @@ where
                 startup_floor: config.startup_floor,
                 upgrade_epoch: config.upgrade_epoch,
                 ml_dsa: config.ml_dsa,
+                ml_dsa_verifier: config.ml_dsa_verifier,
+                ml_dsa_parent: config.ml_dsa_parent,
                 on_epoch: config.on_epoch,
                 page_cache_ref,
                 latest_epoch,
@@ -373,6 +385,12 @@ where
     /// in-progress epoch when the local marshal archive is empty.
     pub fn set_startup_finalization(&mut self, startup_finalization: Finalization<S, V::Commitment>) {
         self.startup_finalization = Some(startup_finalization);
+    }
+
+    /// Anchors an ML-DSA epoch on `digest` when the archive or state-sync
+    /// floor is not a BLS certificate.
+    pub fn set_ml_dsa_parent(&mut self, epoch: Epoch, digest: V::Commitment) {
+        self.ml_dsa_parent = Some((epoch, digest));
     }
 
     pub fn start(
@@ -678,6 +696,19 @@ where
             ));
         }
 
+        if epoch.get() >= self.upgrade_epoch
+            && self
+                .ml_dsa_parent
+                .as_ref()
+                .is_some_and(|(parent, _)| *parent == epoch)
+        {
+            let (_, digest) = self
+                .ml_dsa_parent
+                .take()
+                .expect("matching ml-dsa parent must exist");
+            return Some(Floor::Genesis(digest));
+        }
+
         let Some(boundary_height) = StartupFloor::<V::Commitment>::floor_boundary(epocher, epoch) else {
             return Some(Floor::Genesis(self.genesis_digest));
         };
@@ -733,13 +764,15 @@ where
                 .await;
         }
 
-        let Some(scheme) = self.ml_dsa.clone() else {
-            info!(%epoch, "no local ML-DSA key; following the epoch without voting");
-            return self
-                .context
-                .child("ml_dsa_follower")
-                .with_attribute("epoch", epoch)
-                .spawn(|_| std::future::pending::<()>());
+        // A verifier has no signer, so `me()` is empty and the engine tracks
+        // the epoch without voting. It still registers the mux channels and
+        // reports certificates to marshal.
+        let scheme = match self.ml_dsa.clone() {
+            Some(scheme) => scheme,
+            None => {
+                info!(%epoch, "no local ML-DSA key; verifying the epoch without voting");
+                self.ml_dsa_verifier.clone()
+            }
         };
         // The new engine anchors on the parent block. A BLS finalization is not
         // a certificate of the ML-DSA scheme. The engine journal resumes a
