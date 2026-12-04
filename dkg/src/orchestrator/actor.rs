@@ -204,9 +204,9 @@ where
     /// uses this instead of `ml_dsa`, so it still registers channels and
     /// reports finalizations.
     pub ml_dsa_verifier: crate::MlDsaScheme,
-    /// Parent block of an ML-DSA epoch recovered from the archive or from a
-    /// state-sync anchor. The BLS floor fields cannot store that certificate.
-    pub ml_dsa_parent: Option<(Epoch, V::Commitment)>,
+    /// ML-DSA finalization recovered from the archive or from a state-sync
+    /// anchor. Installed as the engine floor so the certified view is kept.
+    pub ml_dsa_floor: Option<Finalization<crate::MlDsaScheme, V::Commitment>>,
     /// Called with the epoch as the engine for that epoch starts.
     ///
     /// The handshake uses this to move to the hybrid suite on the same epoch.
@@ -283,7 +283,7 @@ where
     upgrade_epoch: u64,
     ml_dsa: Option<crate::MlDsaScheme>,
     ml_dsa_verifier: crate::MlDsaScheme,
-    ml_dsa_parent: Option<(Epoch, V::Commitment)>,
+    ml_dsa_floor: Option<Finalization<crate::MlDsaScheme, V::Commitment>>,
     on_epoch: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     page_cache_ref: CacheRef,
 
@@ -364,7 +364,7 @@ where
                 upgrade_epoch: config.upgrade_epoch,
                 ml_dsa: config.ml_dsa,
                 ml_dsa_verifier: config.ml_dsa_verifier,
-                ml_dsa_parent: config.ml_dsa_parent,
+                ml_dsa_floor: config.ml_dsa_floor,
                 on_epoch: config.on_epoch,
                 page_cache_ref,
                 latest_epoch,
@@ -387,10 +387,12 @@ where
         self.startup_finalization = Some(startup_finalization);
     }
 
-    /// Anchors an ML-DSA epoch on `digest` when the archive or state-sync
-    /// floor is not a BLS certificate.
-    pub fn set_ml_dsa_parent(&mut self, epoch: Epoch, digest: V::Commitment) {
-        self.ml_dsa_parent = Some((epoch, digest));
+    /// Installs an ML-DSA finalization used to resume that epoch at its view.
+    pub fn set_ml_dsa_floor(
+        &mut self,
+        finalization: Finalization<crate::MlDsaScheme, V::Commitment>,
+    ) {
+        self.ml_dsa_floor = Some(finalization);
     }
 
     pub fn start(
@@ -698,15 +700,19 @@ where
 
         if epoch.get() >= self.upgrade_epoch
             && self
-                .ml_dsa_parent
+                .ml_dsa_floor
                 .as_ref()
-                .is_some_and(|(parent, _)| *parent == epoch)
+                .is_some_and(|floor| floor.epoch() == epoch)
         {
-            let (_, digest) = self
-                .ml_dsa_parent
-                .take()
-                .expect("matching ml-dsa parent must exist");
-            return Some(Floor::Genesis(digest));
+            // `enter_epoch` installs the certificate. This value is replaced
+            // there; it only records that the epoch has a floor.
+            return Some(Floor::Genesis(
+                self.ml_dsa_floor
+                    .as_ref()
+                    .expect("matching ml-dsa floor must exist")
+                    .proposal
+                    .payload,
+            ));
         }
 
         let Some(boundary_height) = StartupFloor::<V::Commitment>::floor_boundary(epocher, epoch) else {
@@ -774,12 +780,15 @@ where
                 self.ml_dsa_verifier.clone()
             }
         };
-        // The new engine anchors on the parent block. A BLS finalization is not
-        // a certificate of the ML-DSA scheme. The engine journal resumes a
-        // restart inside the same epoch from the floor it already recorded.
-        let floor = match floor {
-            Floor::Genesis(digest) => Floor::Genesis(digest),
-            Floor::Finalized(finalization) => Floor::Genesis(finalization.proposal.payload),
+        // An ML-DSA certificate resumes at its view. A BLS finalization is not
+        // a certificate of this scheme, so the engine starts at view zero on
+        // that block and the journal resumes a restart inside the epoch.
+        let floor = match self.ml_dsa_floor.take_if(|floor| floor.epoch() == epoch) {
+            Some(finalization) => Floor::Finalized(finalization),
+            None => match floor {
+                Floor::Genesis(digest) => Floor::Genesis(digest),
+                Floor::Finalized(finalization) => Floor::Genesis(finalization.proposal.payload),
+            },
         };
         let reporter = Lift::<_, MarshalScheme<S>, _, _>::new(
             self.marshal.clone(),

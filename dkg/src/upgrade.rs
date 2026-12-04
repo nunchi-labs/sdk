@@ -27,7 +27,7 @@ use commonware_consensus::{
         types::{Activity, Finalization, Notarization},
     },
     types::Epoch,
-    Epochable, Reporter,
+    Reporter,
 };
 use commonware_cryptography::{
     certificate, ed25519,
@@ -297,16 +297,22 @@ pub fn lift_finalization<D: Digest>(
     }
 }
 
-/// Parent of an ML-DSA finalization.
+/// ML-DSA finalization inside `finalization`.
 ///
-/// The BLS orchestrator floor cannot hold this certificate. The epoch and the
-/// finalized block's digest are enough for the next ML-DSA engine to anchor
-/// on it. A BLS finalization returns `None`.
-pub fn ml_dsa_parent<D: Digest + Copy>(
+/// The BLS orchestrator floor cannot hold this certificate. The ML-DSA engine
+/// resumes at its view. A BLS finalization returns `None`.
+pub fn ml_dsa_floor<D: Digest>(
     finalization: &Finalization<ConsensusArchive, D>,
-) -> Option<(Epoch, D)> {
+) -> Option<Finalization<MlDsaScheme, D>>
+where
+    D: Clone,
+    <MlDsaScheme as certificate::Verifier>::Certificate: Clone,
+{
     match &finalization.certificate {
-        either::Certificate::Right(_) => Some((finalization.epoch(), finalization.proposal.payload)),
+        either::Certificate::Right(certificate) => Some(Finalization {
+            proposal: finalization.proposal.clone(),
+            certificate: certificate.clone(),
+        }),
         either::Certificate::Left(_) => None,
     }
 }
@@ -356,6 +362,7 @@ mod tests {
     use commonware_consensus::{
         simplex::types::{Finalize, Proposal},
         types::{Round, View},
+        Epochable as _,
     };
     use commonware_cryptography::{
         bls12381::{

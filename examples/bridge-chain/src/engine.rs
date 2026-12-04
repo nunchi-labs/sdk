@@ -407,9 +407,9 @@ where
         let recovered_floor = recovered_archive
             .clone()
             .and_then(nunchi_dkg::upgrade::take_classical);
-        let ml_dsa_parent = recovered_archive
+        let ml_dsa_floor = recovered_archive
             .as_ref()
-            .and_then(nunchi_dkg::upgrade::ml_dsa_parent);
+            .and_then(nunchi_dkg::upgrade::ml_dsa_floor);
 
         let n_coding_participants = u16::try_from(config.output.players().len())
             .expect("participant count must fit in u16");
@@ -623,7 +623,7 @@ where
                 upgrade_epoch: config.upgrade_epoch,
                 ml_dsa,
                 ml_dsa_verifier: ml_dsa_verifier(config.ml_dsa.as_ref()),
-                ml_dsa_parent,
+                ml_dsa_floor,
                 on_epoch: config.on_epoch.clone(),
             },
         );
