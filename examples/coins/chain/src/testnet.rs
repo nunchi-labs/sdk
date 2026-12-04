@@ -369,7 +369,10 @@ pub struct UpgradeConfig {
     pub certificate_key: String,
     /// 32-byte hex seed for this process's hybrid handshake key.
     pub handshake_seed: String,
-    /// One entry per validator, plus any secondary that dials after the upgrade.
+    /// Validators, and any secondary that should still dial after the upgrade.
+    ///
+    /// Every DKG validator must appear here. A name that is not a validator is
+    /// a handshake peer only. Its certificate key is not a consensus share.
     pub participants: Vec<UpgradeParticipant>,
 }
 
@@ -1364,7 +1367,7 @@ fn decode_upgrade(
         Error::Upgrade("handshake_seed must be 32 bytes".to_string())
     })?;
     let handshake_secret = nunchi_crypto::pq::MlDsa65Secret::from_bytes(seed);
-    let mut certificate_pairs = Vec::with_capacity(upgrade.participants.len());
+    let mut certificate_pairs = Vec::with_capacity(validators.len());
     let mut handshake_peers = HashMap::with_capacity(upgrade.participants.len());
     for participant in &upgrade.participants {
         let name = decode_unit::<PublicKey>(&participant.name, "upgrade.participants.name")?;
@@ -1378,7 +1381,12 @@ fn decode_upgrade(
                 "handshake public key for {name} is not an ML-DSA-65 key"
             ))
         })?;
-        certificate_pairs.push((name.clone(), certificate));
+        // Secondaries are listed so they can complete the hybrid handshake.
+        // Putting them in the certificate committee would give them a vote
+        // and change the quorum.
+        if validators.position(&name).is_some() {
+            certificate_pairs.push((name.clone(), certificate));
+        }
         if handshake_peers.insert(name, handshake).is_some() {
             return Err(Error::Upgrade(
                 "upgrade participants name the same Ed25519 key twice".to_string(),
@@ -1462,5 +1470,54 @@ mod tests {
                 .get(),
             MAX_CHANNEL_RATE_PER_SECOND
         );
+    }
+
+    #[test]
+    fn a_secondary_stays_out_of_the_ml_dsa_committee() {
+        let validator_name = ed25519::PrivateKey::from_seed(1).public_key();
+        let secondary_name = ed25519::PrivateKey::from_seed(2).public_key();
+        let validator_cert = ml_dsa::PrivateKey::<MlDsa65>::from_seed(1);
+        let secondary_cert = ml_dsa::PrivateKey::<MlDsa65>::from_seed(2);
+        let participant = |name: &PublicKey, certificate: &ml_dsa::PrivateKey<MlDsa65>, seed| {
+            let handshake = nunchi_crypto::pq::MlDsa65Secret::from_seed(seed).public_key();
+            UpgradeParticipant {
+                name: encode(name),
+                certificate: encode(&certificate.public_key()),
+                handshake: hex(&handshake.to_bytes()),
+            }
+        };
+        let upgrade = UpgradeConfig {
+            epoch: 3,
+            certificate_key: encode(&validator_cert),
+            handshake_seed: hex(&[1u8; 32]),
+            participants: vec![
+                participant(&validator_name, &validator_cert, 1),
+                participant(&secondary_name, &secondary_cert, 2),
+            ],
+        };
+        let validators = Set::from_iter_dedup([validator_name.clone()]);
+        let prepared = decode_upgrade(Some(&upgrade), &validators)
+            .expect("upgrade config")
+            .expect("prepared upgrade");
+        assert_eq!(prepared.identity.participants.len(), 1);
+        assert!(prepared
+            .identity
+            .participants
+            .get_value(&validator_name)
+            .is_some());
+        assert!(prepared
+            .identity
+            .participants
+            .get_value(&secondary_name)
+            .is_none());
+        assert!(prepared.handshake_peers.contains_key(&secondary_name));
+        assert!(prepared.identity.signing_scheme(b"ns").is_some());
+
+        let mut secondary = upgrade;
+        secondary.certificate_key = encode(&secondary_cert);
+        let prepared = decode_upgrade(Some(&secondary), &validators)
+            .expect("secondary config")
+            .expect("prepared upgrade");
+        assert!(prepared.identity.signing_scheme(b"ns").is_none());
     }
 }
