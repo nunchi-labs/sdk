@@ -106,6 +106,11 @@ impl ValidatorCups {
             inner: Cups::new(handshake, cups::Version::V1),
         }
     }
+
+    /// Record the consensus epoch. Clones of this layer share it.
+    pub fn observe_epoch(&self, epoch: u64) {
+        self.inner.handshake.observe_epoch(epoch);
+    }
 }
 
 /// SAKE V1 record layer used by nodes that have not scheduled an upgrade.

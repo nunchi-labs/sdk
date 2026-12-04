@@ -15,6 +15,7 @@ pq = [
     "dep:commonware-cryptography-curve25519",
     "dep:commonware-math",
     "dep:commonware-runtime",
+    "dep:commonware-actor",
     "dep:commonware-p2p",
     "dep:commonware-stream",
     "dep:ml-dsa",
@@ -26,6 +27,7 @@ pq = [
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }
+commonware-actor = { workspace = true, optional = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-cryptography-curve25519 = { workspace = true, optional = true }

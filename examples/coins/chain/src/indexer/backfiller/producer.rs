@@ -6,7 +6,7 @@ use crate::{
         },
         IndexerMetrics, SpoolLimits,
     },
-    Block, Finalized, Scheme,
+    Block, Finalized,
 };
 use commonware_actor::{
     mailbox::{self, Overflow, Policy},
@@ -130,7 +130,7 @@ struct Actor<E: Clock + Storage + Metrics> {
     context: ContextCell<E>,
     uploads: SharedState,
     metrics: IndexerMetrics,
-    marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+    marshal: MarshalMailbox<nunchi_dkg::ConsensusArchive, crate::EngineVariant>,
     admission: AdmissionSender,
     receiver: mailbox::Receiver<Message>,
     retry: Duration,
@@ -179,7 +179,7 @@ impl<E: Clock + Storage + Metrics + Spawner> Actor<E> {
         context: E,
         uploads: SharedState,
         metrics: IndexerMetrics,
-        marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+        marshal: MarshalMailbox<nunchi_dkg::ConsensusArchive, crate::EngineVariant>,
         admission: AdmissionSender,
         config: Config,
     ) -> (Self, Producer) {
@@ -298,6 +298,18 @@ impl<E: Clock + Storage + Metrics + Spawner> Actor<E> {
             }
             break proof;
         };
+        // The indexer stores BLS threshold certificates. An ML-DSA finalization
+        // has no seed and does not fit that record.
+        let Some(proof) = nunchi_dkg::upgrade::take_classical(proof) else {
+            warn!(
+                height = candidate.height,
+                "skipping ML-DSA finalization; the indexer stores BLS certificates"
+            );
+            self.metrics.certificate_request_finished();
+            self.metrics
+                .producer_recorded(ProducerStatus::MissingFinalization, started.elapsed());
+            return RecordOutcome::ResetMailbox;
+        };
         self.metrics.certificate_request_finished();
         let enqueued_at_millis = self
             .context
@@ -341,7 +353,7 @@ pub fn init<E>(
     context: E,
     uploads: SharedState,
     metrics: IndexerMetrics,
-    marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
+    marshal: MarshalMailbox<nunchi_dkg::ConsensusArchive, crate::EngineVariant>,
     admission: AdmissionSender,
     config: Config,
 ) -> (Producer, Handle<()>)

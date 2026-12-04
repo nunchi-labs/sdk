@@ -18,7 +18,6 @@ use commonware_storage::{mmr::Location, qmdb::sync::Target};
 use commonware_utils::{non_empty_range, range::NonEmptyRange, SystemTimeExt};
 use futures::{lock::Mutex as AsyncMutex, FutureExt, StreamExt};
 use nunchi_common::{Overlay, QmdbBatch, QmdbDatabaseSet, QmdbMerkleized, Runtime, RuntimeContext};
-use nunchi_dkg::Scheme;
 use nunchi_mempool::{MempoolHandle, PoolTransaction};
 use rand::{CryptoRng, Rng};
 use std::{
@@ -852,7 +851,7 @@ where
     Ext: ConsensusExtension + Sync,
     Events: EventConsumer,
 {
-    type SigningScheme = Scheme;
+    type SigningScheme = nunchi_dkg::ConsensusArchive;
     type Context = CodingContext<R::Transaction, Ext>;
     type Block = CodingBlock<R::Transaction, Ext>;
     type Databases = QmdbDatabaseSet<E>;

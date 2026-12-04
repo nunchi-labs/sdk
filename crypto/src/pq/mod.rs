@@ -15,9 +15,9 @@
 //! with ML-DSA-65 and mixes ML-KEM-768 with X25519. [`UpgradingHandshake::observe_epoch`]
 //! records the consensus epoch, and the node refuses a suite that epoch does
 //! not accept. The epoch before the upgrade and the upgrade epoch accept
-//! both. `upgrade_epoch == u64::MAX` accepts only SAKE. Discovery's `track`
-//! registers the classical suite for a peer named by an Ed25519 key, so a
-//! network stays on SAKE until it registers the hybrid suite.
+//! both. `upgrade_epoch == u64::MAX` accepts only SAKE. [`suite::SuiteManager`]
+//! registers the hybrid suite for epochs at and after the upgrade, and SAKE
+//! before it.
 //!
 //! # What stayed classical
 //!
@@ -26,11 +26,11 @@
 //!   enum would make a 256-signer authorization larger than
 //!   `nunchi_chain::MAX_BLOCK_TX_BYTES`, which the coin, oracle, and
 //!   authority transaction bounds rely on.
-//! * The DKG orchestrator still signs BLS12-381 threshold certificates.
-//!   There is no post-quantum threshold scheme, so an ML-DSA epoch is one
-//!   signature per validator. `nunchi_dkg::upgrade` is the marshal scheme
-//!   that stores a BLS certificate and an ML-DSA certificate in one archive,
-//!   selected by epoch.
+//! * There is no post-quantum threshold scheme. Before the upgrade epoch the
+//!   DKG orchestrator signs BLS12-381 threshold certificates. From that epoch
+//!   on, each validator signs an ML-DSA-65 certificate with its own key.
+//!   `nunchi_dkg::upgrade` is the marshal scheme that stores both. An upgrade
+//!   epoch of `u64::MAX` never leaves BLS.
 //! * Record encryption stays ChaCha20-Poly1305. The symmetric cipher is not
 //!   the harvest-now-decrypt-later exposure; the key exchange was.
 //! * Discovery gossip is signed by the Ed25519 peer name. That signature is
@@ -66,6 +66,7 @@
 mod era;
 mod handshake;
 mod identity;
+mod suite;
 
 pub use era::{
     accepts_era, dial_era, CertificateSuite, EpochCryptography, HandshakeEra,
@@ -74,6 +75,7 @@ pub use handshake::{
     classical_cups, Error as HandshakeError, HandshakeSuite, UpgradingHandshake, ValidatorCups,
 };
 pub use identity::{IdentityError, MlDsa65Public, MlDsa65Secret, MlDsa65Signature};
+pub use suite::{suite_for_epoch, SuiteManager};
 
 #[cfg(test)]
 mod tests;

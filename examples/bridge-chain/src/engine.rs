@@ -1,7 +1,7 @@
 use crate::execution::NodeHandle;
 use crate::{
-    application, Block, BlockCommitment, EngineVariant, EpochProvider, Finalization,
-    NoopTransaction, Provider, PublicKey, Scheme, BLOCKS_PER_EPOCH,
+    application, Block, BlockCommitment, EngineVariant, EpochProvider, NoopTransaction,
+    Provider, PublicKey, Scheme, BLOCKS_PER_EPOCH,
 };
 use commonware_coding::ReedSolomon;
 use commonware_consensus::{
@@ -91,6 +91,12 @@ pub struct Config<B: Blocker<PublicKey = PublicKey>, P: Manager<PublicKey = Publ
     pub pool_config: PoolConfig,
     pub bridge: BridgeMailbox,
     pub bridge_handle: Handle<()>,
+    /// First epoch that signs ML-DSA-65 certificates. `u64::MAX` stays on BLS.
+    pub upgrade_epoch: u64,
+    /// ML-DSA committee identity of this validator. Required when `upgrade_epoch` is finite.
+    pub ml_dsa: Option<nunchi_dkg::MlDsaIdentity>,
+    /// Called with the epoch as that epoch's consensus engine starts.
+    pub on_epoch: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,8 +132,15 @@ type MarshaledApp<E, S> = BoxedAutomaton<
         FixedEpocher,
     >,
 >;
-type SchemeProvider = Provider<Scheme, ed25519::PrivateKey>;
-type FinalizationsArchive<E> = immutable::Archive<E, Digest, Finalization>;
+type BlsProvider = Provider<Scheme, ed25519::PrivateKey>;
+type ArchiveProvider = commonware_consensus::simplex::scheme::either::Provider<
+    BlsProvider,
+    commonware_cryptography::certificate::ConstantProvider<nunchi_dkg::MlDsaScheme, Epoch>,
+>;
+type SchemeProvider = ArchiveProvider;
+type StoredFinalization =
+    commonware_consensus::simplex::types::Finalization<nunchi_dkg::ConsensusArchive, BlockCommitment>;
+type FinalizationsArchive<E> = immutable::Archive<E, Digest, StoredFinalization>;
 type BlocksArchive<E> = immutable::Archive<
     E,
     Digest,
@@ -238,6 +251,47 @@ where
         let num_participants =
             commonware_utils::NZU32!(config.peer_config.max_participants_per_round());
         let block_codec_config = (num_participants, ());
+        if config.upgrade_epoch != u64::MAX && config.ml_dsa.is_none() {
+            panic!(
+                "upgrade epoch {} requires this validator's ML-DSA identity",
+                config.upgrade_epoch
+            );
+        }
+        let certificate_verifier = <BlsProvider as EpochProvider>::certificate_verifier(
+            &consensus_namespace,
+            &config.output,
+        );
+        let floor_verifier = certificate_verifier
+            .clone()
+            .expect("threshold scheme must support epoch-independent certificates");
+        let provider = Provider::new(
+            consensus_namespace.clone(),
+            config.signer.clone(),
+            certificate_verifier,
+        );
+        let ml_dsa_verifier = |identity: Option<&nunchi_dkg::MlDsaIdentity>| match identity {
+            Some(identity) if config.upgrade_epoch != u64::MAX => {
+                identity.verifier(&consensus_namespace)
+            }
+            _ => nunchi_dkg::upgrade::placeholder_verifier(&consensus_namespace),
+        };
+        let ml_dsa = config
+            .ml_dsa
+            .as_ref()
+            .filter(|_| config.upgrade_epoch != u64::MAX)
+            .and_then(|identity| identity.signing_scheme(&consensus_namespace));
+        let archive_selector = || {
+            nunchi_dkg::PlanSelector::new(nunchi_dkg::CertificatePlan {
+                upgrade_epoch: config.upgrade_epoch,
+            })
+        };
+        let archive_provider = commonware_consensus::simplex::scheme::either::Provider::new(
+            archive_selector(),
+            provider.clone(),
+            commonware_cryptography::certificate::ConstantProvider::new(ml_dsa_verifier(
+                config.ml_dsa.as_ref(),
+            )),
+        );
 
         let (dkg, dkg_mailbox) = dkg::Actor::new(
             context.child("dkg"),
@@ -290,7 +344,9 @@ where
                 ),
                 ordinal_write_buffer: WRITE_BUFFER,
                 items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
-                codec_config: (),
+                codec_config: commonware_cryptography::certificate::Provider::certificate_codec_config_unbounded(
+                    &archive_provider,
+                ),
                 replay_buffer: REPLAY_BUFFER,
             },
         )
@@ -345,22 +401,11 @@ where
             )
             .await
             .expect("failed to read recovered finalization floor")
+            .and_then(nunchi_dkg::upgrade::take_classical)
         } else {
             None
         };
 
-        let certificate_verifier = <SchemeProvider as EpochProvider>::certificate_verifier(
-            &consensus_namespace,
-            &config.output,
-        );
-        let floor_verifier = certificate_verifier
-            .clone()
-            .expect("threshold scheme must support epoch-independent certificates");
-        let provider = Provider::new(
-            consensus_namespace,
-            config.signer.clone(),
-            certificate_verifier,
-        );
         let n_coding_participants = u16::try_from(config.output.players().len())
             .expect("participant count must fit in u16");
         assert!(
@@ -372,7 +417,7 @@ where
         let (shards, shard_mailbox) = shards::Engine::new(
             context.child("shards"),
             shards::Config {
-                scheme_provider: provider.clone(),
+                scheme_provider: archive_provider.clone(),
                 blocker: config.blocker.clone(),
                 block_codec_config,
                 strategy: config.strategy.clone(),
@@ -430,7 +475,7 @@ where
         .await;
         let genesis_commitment = coded_genesis.commitment();
         let mut plan =
-            SyncPlan::<_, Scheme, EngineVariant>::init(
+            SyncPlan::<_, nunchi_dkg::ConsensusArchive, EngineVariant>::init(
                 context.child("sync_plan"),
                 config.partition_prefix.clone(),
             )
@@ -454,9 +499,16 @@ where
             },
         );
         let state_sync_handle = state_sync.start(state_sync_network);
+        let probe_provider = commonware_consensus::simplex::scheme::either::Provider::new(
+            archive_selector(),
+            floor_provider,
+            commonware_cryptography::certificate::ConstantProvider::new(ml_dsa_verifier(
+                config.ml_dsa.as_ref(),
+            )),
+        );
         let (probe, probe_mailbox) = Probe::new(ProbeConfig {
             context: context.child("probe"),
-            provider: floor_provider,
+            provider: probe_provider,
             strategy: config.strategy.clone(),
             mailbox_size: MAILBOX_SIZE,
             blocker: config.blocker.clone(),
@@ -471,18 +523,16 @@ where
                 .expect("state-sync floor probe stopped");
             plan = plan.set_floor(floor).await;
         }
-        let marshal_start = recovered_floor
-            .clone()
-            .map_or_else(
-                || plan.marshal_start(std::sync::Arc::new(coded_genesis)),
-                marshal::Start::Floor,
-            );
+        let marshal_start = match recovered_floor.clone() {
+            Some(floor) => marshal::Start::Floor(nunchi_dkg::upgrade::lift_finalization(floor)),
+            None => plan.marshal_start(std::sync::Arc::new(coded_genesis)),
+        };
         let (marshal, marshal_mailbox, marshal_floor) = MarshalActor::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
-                provider: provider.clone(),
+                provider: archive_provider.clone(),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 start: marshal_start,
                 partition_prefix: format!("{}_marshal", config.partition_prefix),
@@ -539,7 +589,7 @@ where
                 ),
                 marshal: marshal_mailbox.clone(),
                 shards: shard_mailbox.clone(),
-                scheme_provider: provider.clone(),
+                scheme_provider: archive_provider.clone(),
                 strategy: config.strategy.clone(),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             },
@@ -565,6 +615,9 @@ where
                 recovered_floor,
                 startup_finalization: None,
                 startup_floor: None,
+                upgrade_epoch: config.upgrade_epoch,
+                ml_dsa,
+                on_epoch: config.on_epoch.clone(),
             },
         );
 

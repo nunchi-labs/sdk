@@ -41,10 +41,26 @@ where
     Ext: BlockExtension + Clone + Send + Sync,
 {
     let committee = participants.get();
+    // ML-DSA-65 certificates are larger than BLS threshold certificates. The
+    // cap admits both so a chain can cross the upgrade epoch without a peer
+    // disconnecting on an oversized vote.
+    let simplex = orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee)
+        .max(orchestrator::max_payload_size::<nunchi_dkg::MlDsaScheme, BlockCommitment<Tx, Ext>>(committee));
+    let marshal = marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(
+        committee,
+        block_codec_config,
+    )
+    .max(marshal::max_payload_size::<EngineVariant<Tx, Ext>, nunchi_dkg::MlDsaScheme>(
+        committee,
+        block_codec_config,
+    ));
+    let floor = probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee).max(
+        probe::max_payload_size::<EngineVariant<Tx, Ext>, nunchi_dkg::MlDsaScheme>(committee),
+    );
     max_message_size([
-        orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee),
-        marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee, block_codec_config),
-        probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee),
+        simplex,
+        marshal,
+        floor,
         dkg::max_payload_size::<MinSig, ed25519::PublicKey>(participants),
         state_sync::max_payload_size::<mmr::Family, Digest>(max_serve_ops, max_operation_bytes),
         max_tx_bytes,

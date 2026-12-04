@@ -3733,6 +3733,7 @@ name = "nunchi-crypto"
 version = "2026.9.0-alpha.1"
 dependencies = [
  "bytes",
+ "commonware-actor",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-cryptography-curve25519",

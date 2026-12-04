@@ -24,9 +24,10 @@ pub type ThresholdScheme<V> =
 pub type EdScheme = simplex::scheme::ed25519::Scheme;
 /// BLS12-381 MinSig threshold certificates.
 ///
-/// This is the scheme the DKG orchestrator signs with. Epochs from the
-/// upgrade onward sign ML-DSA-65 certificates instead, and one marshal holds
-/// both. See [`crate::upgrade`].
+/// This is the scheme the DKG orchestrator signs with before the upgrade
+/// epoch. From that epoch on it signs [`crate::upgrade::MlDsaScheme`], and
+/// marshal holds both in [`crate::upgrade::ConsensusArchive`]. An upgrade
+/// epoch of `u64::MAX` never leaves this scheme.
 pub type Scheme = ThresholdScheme<MinSig>;
 pub type Seed = simplex::scheme::bls12381_threshold::vrf::Seed<MinSig>;
 pub use simplex::scheme::bls12381_threshold::vrf::Seedable;

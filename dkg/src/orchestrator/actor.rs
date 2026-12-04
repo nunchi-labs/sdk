@@ -2,21 +2,61 @@
 
 use crate::{
     orchestrator::{ingress::Message, Mailbox},
+    upgrade::Lift,
     EpochProvider, Provider,
 };
-use commonware_actor::mailbox;
+use commonware_actor::{mailbox, Feedback};
 use commonware_consensus::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
     simplex::{
-        self, elector::Config as Elector, scheme, types::Activity, types::Context,
-        types::Finalization, Floor, Plan, SkipPolicy, ForwardPolicy,
+        self,
+        elector::{Config as Elector, RoundRobin},
+        scheme::{self, either},
+        types::Activity,
+        types::Context,
+        types::Finalization,
+        Floor, ForwardPolicy, Plan, SkipPolicy,
     },
     types::{Epoch, Epocher, FixedEpocher, Height, ViewDelta},
-    CertifiableAutomaton, Epochable, Relay, Reporter, Reporters,
+    CertifiableAutomaton, Epochable, Relay, Reporter,
 };
+use commonware_cryptography::sha256::Sha256;
 use commonware_cryptography::{
     bls12381::primitives::variant::MinSig, certificate::Scheme, ed25519, Digest,
 };
+
+/// Marshal scheme: BLS on the left, ML-DSA-65 on the right.
+type MarshalScheme<S> = either::Scheme<S, crate::MlDsaScheme>;
+
+/// Reports one activity to marshal, wrapped onto the archive scheme, and to
+/// the chain's own reporter.
+struct Also<A, B> {
+    marshal: A,
+    other: B,
+}
+
+impl<A: Clone, B: Clone> Clone for Also<A, B> {
+    fn clone(&self) -> Self {
+        Self {
+            marshal: self.marshal.clone(),
+            other: self.other.clone(),
+        }
+    }
+}
+
+impl<A, B> Reporter for Also<A, B>
+where
+    A: Reporter,
+    B: Reporter<Activity = A::Activity>,
+    A::Activity: Clone,
+{
+    type Activity = A::Activity;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        let _ = self.other.report(activity.clone());
+        self.marshal.report(activity)
+    }
+}
 use commonware_macros::select_loop;
 use commonware_p2p::{
     utils::mux::{Builder, MuxHandle, Muxer},
@@ -34,12 +74,13 @@ use commonware_runtime::{
 };
 use commonware_storage::metadata::{self, Metadata};
 use commonware_utils::sequence::U64;
-use commonware_utils::{vec::NonEmptyVec, NonZeroDuration, NZUsize};
+use commonware_utils::{vec::NonEmptyVec, N3f1, NonZeroDuration, NZUsize};
 use rand::CryptoRng;
 use std::{
     collections::BTreeMap,
     marker::PhantomData,
     num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
     time::Duration,
 };
 use tracing::{debug, error, info, warn};
@@ -122,7 +163,7 @@ where
             PublicKey = ed25519::PublicKey,
             Plan = Plan<ed25519::PublicKey>,
         >,
-    S: Scheme,
+    S: Scheme<PublicKey = ed25519::PublicKey, Faults = N3f1> + scheme::Native,
     L: Elector<S>,
     T: Strategy,
     R: Reporter<Activity = Activity<S, V::Commitment>> + Clone,
@@ -130,7 +171,7 @@ where
     pub oracle: B,
     pub application: A,
     pub provider: Provider<S, ed25519::PrivateKey>,
-    pub marshal: MarshalMailbox<S, V>,
+    pub marshal: MarshalMailbox<MarshalScheme<S>, V>,
     pub reporter: R,
     pub elector: L,
     pub strategy: T,
@@ -152,6 +193,16 @@ where
     /// A certificate-verified state-sync anchor for an in-progress epoch.
     pub startup_finalization: Option<Finalization<S, V::Commitment>>,
     pub startup_floor: Option<StartupFloor<V::Commitment>>,
+    /// First epoch that signs ML-DSA-65 certificates. `u64::MAX` stays on BLS.
+    pub upgrade_epoch: u64,
+    /// ML-DSA scheme this validator signs with once `upgrade_epoch` is reached.
+    ///
+    /// Required when `upgrade_epoch` is not `u64::MAX`.
+    pub ml_dsa: Option<crate::MlDsaScheme>,
+    /// Called with the epoch as the engine for that epoch starts.
+    ///
+    /// The handshake uses this to move to the hybrid suite on the same epoch.
+    pub on_epoch: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// A certified startup boundary that can anchor the first entered epoch when
@@ -194,7 +245,7 @@ where
             PublicKey = ed25519::PublicKey,
             Plan = Plan<ed25519::PublicKey>,
         >,
-    S: Scheme,
+    S: Scheme<PublicKey = ed25519::PublicKey, Faults = N3f1> + scheme::Native,
     L: Elector<S>,
     T: Strategy,
     R: Reporter<Activity = Activity<S, V::Commitment>> + Clone,
@@ -206,7 +257,7 @@ where
     application: A,
 
     oracle: B,
-    marshal: MarshalMailbox<S, V>,
+    marshal: MarshalMailbox<MarshalScheme<S>, V>,
     reporter: R,
     provider: Provider<S, ed25519::PrivateKey>,
     elector: L,
@@ -221,6 +272,9 @@ where
     recovered_floor: Option<Finalization<S, V::Commitment>>,
     startup_finalization: Option<Finalization<S, V::Commitment>>,
     startup_floor: Option<StartupFloor<V::Commitment>>,
+    upgrade_epoch: u64,
+    ml_dsa: Option<crate::MlDsaScheme>,
+    on_epoch: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     page_cache_ref: CacheRef,
 
     latest_epoch: Gauge,
@@ -243,7 +297,7 @@ where
             PublicKey = ed25519::PublicKey,
             Plan = Plan<ed25519::PublicKey>,
         >,
-    S: scheme::Scheme<V::Commitment, PublicKey = ed25519::PublicKey>,
+    S: scheme::Scheme<V::Commitment, PublicKey = ed25519::PublicKey> + scheme::Native,
     L: Elector<S>,
     T: Strategy,
     R: Reporter<Activity = Activity<S, V::Commitment>> + Clone,
@@ -297,6 +351,9 @@ where
                 recovered_floor: config.recovered_floor,
                 startup_finalization: config.startup_finalization,
                 startup_floor: config.startup_floor,
+                upgrade_epoch: config.upgrade_epoch,
+                ml_dsa: config.ml_dsa,
+                on_epoch: config.on_epoch,
                 page_cache_ref,
                 latest_epoch,
                 partition_cleanup_total,
@@ -489,7 +546,15 @@ where
                     let _ = self.latest_epoch.try_set(transition.epoch.get());
                     let _ = self.partitions_active.try_set(engines.len());
 
-                    info!(epoch = %transition.epoch, "entered epoch");
+                    info!(
+                        epoch = %transition.epoch,
+                        scheme = if transition.epoch.get() < self.upgrade_epoch {
+                            "bls12-381"
+                        } else {
+                            "ml-dsa-65"
+                        },
+                        "entered epoch"
+                    );
                 }
                 Message::Exit(epoch) => {
                     // Remove the engine and abort it.
@@ -646,7 +711,77 @@ where
         certificate_mux: &mut MuxHandle<impl Sender<PublicKey = ed25519::PublicKey>>,
         resolver_mux: &mut MuxHandle<impl Sender<PublicKey = ed25519::PublicKey>>,
     ) -> Handle<()> {
-        // Start the new engine
+        if let Some(on_epoch) = &self.on_epoch {
+            on_epoch(epoch.get());
+        }
+        if epoch.get() < self.upgrade_epoch {
+            let reporter = Also {
+                marshal: Lift::new(self.marshal.clone(), either::Certificate::Left),
+                other: self.reporter.clone(),
+            };
+            return self
+                .launch(
+                    epoch,
+                    floor,
+                    scheme,
+                    self.elector.clone(),
+                    reporter,
+                    vote_mux,
+                    certificate_mux,
+                    resolver_mux,
+                )
+                .await;
+        }
+
+        let Some(scheme) = self.ml_dsa.clone() else {
+            info!(%epoch, "no local ML-DSA key; following the epoch without voting");
+            return self
+                .context
+                .child("ml_dsa_follower")
+                .with_attribute("epoch", epoch)
+                .spawn(|_| std::future::pending::<()>());
+        };
+        // The new engine anchors on the parent block. A BLS finalization is not
+        // a certificate of the ML-DSA scheme. The engine journal resumes a
+        // restart inside the same epoch from the floor it already recorded.
+        let floor = match floor {
+            Floor::Genesis(digest) => Floor::Genesis(digest),
+            Floor::Finalized(finalization) => Floor::Genesis(finalization.proposal.payload),
+        };
+        let reporter = Lift::<_, MarshalScheme<S>, _, _>::new(
+            self.marshal.clone(),
+            either::Certificate::Right,
+        );
+        self.launch(
+            epoch,
+            floor,
+            scheme,
+            RoundRobin::<Sha256>::default(),
+            reporter,
+            vote_mux,
+            certificate_mux,
+            resolver_mux,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch<C, EL, F>(
+        &mut self,
+        epoch: Epoch,
+        floor: Floor<C, V::Commitment>,
+        scheme: C,
+        elector: EL,
+        reporter: F,
+        vote_mux: &mut MuxHandle<impl Sender<PublicKey = ed25519::PublicKey>>,
+        certificate_mux: &mut MuxHandle<impl Sender<PublicKey = ed25519::PublicKey>>,
+        resolver_mux: &mut MuxHandle<impl Sender<PublicKey = ed25519::PublicKey>>,
+    ) -> Handle<()>
+    where
+        C: scheme::Scheme<V::Commitment, PublicKey = ed25519::PublicKey>,
+        EL: Elector<C>,
+        F: Reporter<Activity = Activity<C, V::Commitment>> + Clone + Send + 'static,
+    {
         let context = self
             .context
             .child("consensus_engine")
@@ -660,11 +795,11 @@ where
             context,
             simplex::Config {
                 scheme,
-                elector: self.elector.clone(),
+                elector,
                 blocker: self.oracle.clone(),
                 automaton: self.application.clone(),
                 relay: self.application.clone(),
-                reporter: Reporters::from((self.marshal.clone(), self.reporter.clone())),
+                reporter,
                 partition: format!("{}_consensus_{}", self.partition_prefix, epoch),
                 mailbox_size: NZUsize!(1024),
                 epoch,
@@ -688,7 +823,6 @@ where
             },
         );
 
-        // Create epoch-specific subchannels
         let vote = vote_mux.register(epoch.get()).await.unwrap();
         let certificate = certificate_mux.register(epoch.get()).await.unwrap();
         let resolver = resolver_mux.register(epoch.get()).await.unwrap();

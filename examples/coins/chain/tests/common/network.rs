@@ -122,6 +122,8 @@ pub(crate) struct ValidatorConfig {
     pub(crate) certification_timeout: Duration,
     pub(crate) timeout_retry: Duration,
     pub(crate) prune_config: PruneConfig,
+    pub(crate) upgrade_epoch: u64,
+    pub(crate) ml_dsa: Option<nunchi_dkg::MlDsaCommittee>,
 }
 
 impl Default for ValidatorConfig {
@@ -133,6 +135,8 @@ impl Default for ValidatorConfig {
             certification_timeout: Duration::from_secs(2),
             timeout_retry: Duration::from_secs(10),
             prune_config: default_state_prune_config(),
+            upgrade_epoch: u64::MAX,
+            ml_dsa: None,
         }
     }
 }
@@ -587,6 +591,26 @@ impl TestNetwork<'_> {
         blocks
     }
 
+    /// Finalization stored by validator `index` at `height`.
+    #[allow(dead_code)]
+    pub(crate) async fn stored_finalization(
+        &self,
+        index: usize,
+        height: u64,
+    ) -> commonware_consensus::simplex::types::Finalization<
+        nunchi_dkg::ConsensusArchive,
+        nunchi_coins_chain::BlockCommitment,
+    > {
+        let node = self
+            .nodes
+            .get(&self.participants[index])
+            .expect("validator not started");
+        node.marshal
+            .get_finalization(commonware_consensus::types::Height::new(height))
+            .await
+            .expect("finalization missing")
+    }
+
     /// Snapshot, in registration order, every started validator's committed coin ledger.
     pub(crate) async fn ledgers(&self) -> Vec<ReadLedger> {
         let mut ledgers = Vec::new();
@@ -745,6 +769,12 @@ async fn start_validator(
         genesis: None,
         indexer: None,
         indexer_spool_limits: Default::default(),
+        upgrade_epoch: cfg.upgrade_epoch,
+        ml_dsa: cfg
+            .ml_dsa
+            .as_ref()
+            .and_then(|committee| committee.identity(&public_key)),
+        on_epoch: None,
     };
 
     let validator_context = context.child("validator").with_attribute("id", &uid);

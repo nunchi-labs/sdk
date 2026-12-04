@@ -32,7 +32,10 @@ pub use public::{
     ProtocolConfigReadCfg, STATE_FORMAT_VERSION,
 };
 pub use setup::PeerConfig;
-pub use upgrade::{ArchiveScheme, CertificatePlan, Lift, MlDsaScheme};
+pub use upgrade::{
+    ArchiveScheme, CertificatePlan, ConsensusArchive, Lift, MlDsaCommittee, MlDsaIdentity,
+    MlDsaScheme, PlanSelector,
+};
 pub use state::{
     Epoch as StoredEpoch, Reconciliation, ReconciliationPhase, Storage,
 };

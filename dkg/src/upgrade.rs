@@ -1,17 +1,21 @@
 //! BLS and ML-DSA certificates in one marshal.
 //!
-//! The DKG orchestrator signs BLS12-381 threshold certificates. From the
-//! upgrade epoch on, validators sign ML-DSA-65 certificates with a key that
-//! is separate from the Ed25519 name. [`ArchiveScheme`] is the
-//! `simplex::scheme::either` scheme marshal verifies with, so one archive
-//! holds both and a restart after the upgrade can still read the certificates
-//! from before it.
+//! Before the configured upgrade epoch, the DKG orchestrator signs BLS12-381
+//! threshold certificates. From that epoch on, it starts an ML-DSA-65 engine
+//! instead. The ML-DSA key is separate from the Ed25519 name. [`ConsensusArchive`]
+//! is the scheme marshal verifies with, so one archive holds both and a
+//! restart after the upgrade can still read the certificates from before it.
 //!
 //! [`either::Scheme`](commonware_consensus::simplex::scheme::either::Scheme)
 //! verifies and does not sign. Each epoch's engine signs with its own scheme.
 //! [`Lift`] wraps those certificates onto the side [`CertificatePlan`] names
-//! before they reach marshal. The side of an epoch is written down before
-//! marshal opens its archives, and it is never changed.
+//! before they reach marshal. The side is a function of the upgrade epoch, so
+//! a node that restarts with the same epoch can read every stored certificate.
+//! Changing the upgrade epoch after an epoch has finalized reinterprets that
+//! epoch's bytes and must not be done.
+//!
+//! `upgrade_epoch == u64::MAX` keeps every epoch on BLS. A chain stays on its
+//! current certificates until an operator sets the epoch.
 
 use commonware_actor::Feedback;
 use commonware_consensus::{
@@ -28,20 +32,29 @@ use commonware_consensus::{
 use commonware_cryptography::{
     certificate, ed25519,
     ml_dsa::{self, MlDsa65},
+    Digest, Signer as _,
 };
-use std::sync::Arc;
+use commonware_utils::ordered::BiMap;
+use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 /// BLS12-381 threshold certificates the DKG orchestrator signs.
 ///
-/// This is [`crate::Scheme`], the classical side of [`ArchiveScheme`].
+/// This is [`crate::Scheme`], the classical side of [`ConsensusArchive`].
 /// [`Lift`] wraps those certificates onto [`either::Certificate::Left`].
 pub type BlsThreshold = crate::Scheme;
 
 /// ML-DSA-65 certificates over the same Ed25519 participant names.
 pub type MlDsaScheme = scheme::ml_dsa::Scheme<ed25519::PublicKey, MlDsa65>;
 
-/// Scheme marshal runs on. It verifies both certificate kinds and never signs.
-pub type ArchiveScheme = either::Scheme<BlsThreshold, MlDsaScheme>;
+/// Scheme marshal runs on.
+///
+/// It verifies both certificate kinds and never signs. The orchestrator signs
+/// with [`BlsThreshold`] before the upgrade epoch and with [`MlDsaScheme`]
+/// from that epoch on.
+pub type ConsensusArchive = either::Scheme<BlsThreshold, MlDsaScheme>;
+
+/// Same scheme as [`ConsensusArchive`].
+pub type ArchiveScheme = ConsensusArchive;
 
 /// Certificate of either scheme, encoded exactly as that scheme encodes it.
 pub type ArchiveCertificate = either::Certificate<
@@ -86,25 +99,27 @@ impl CertificatePlan {
     }
 }
 
-/// Forwards one epoch's engine certificates to a reporter on [`ArchiveScheme`].
+/// Forwards one epoch's engine certificates to a reporter on an either scheme.
 ///
-/// Votes are dropped. [`ArchiveScheme`] does not sign, and marshal does not
+/// Votes are dropped. The archive scheme does not sign, and marshal does not
 /// read votes.
-pub struct Lift<S: certificate::Scheme, R> {
+pub struct Lift<S: certificate::Scheme, A: certificate::Scheme, D, R> {
     reporter: R,
-    wrap: fn(S::Certificate) -> ArchiveCertificate,
+    wrap: fn(S::Certificate) -> A::Certificate,
+    _digest: PhantomData<D>,
 }
 
-impl<S: certificate::Scheme, R> Lift<S, R> {
+impl<S: certificate::Scheme, A: certificate::Scheme, D: Digest, R> Lift<S, A, D, R> {
     /// Wraps each certificate with `wrap` and forwards it to `reporter`.
-    pub const fn new(reporter: R, wrap: fn(S::Certificate) -> ArchiveCertificate) -> Self {
-        Self { reporter, wrap }
+    pub const fn new(reporter: R, wrap: fn(S::Certificate) -> A::Certificate) -> Self {
+        Self {
+            reporter,
+            wrap,
+            _digest: PhantomData,
+        }
     }
 
-    fn notarization(
-        &self,
-        notarization: Notarization<S, commonware_cryptography::sha256::Digest>,
-    ) -> Notarization<ArchiveScheme, commonware_cryptography::sha256::Digest> {
+    fn notarization(&self, notarization: Notarization<S, D>) -> Notarization<A, D> {
         Notarization {
             proposal: notarization.proposal,
             certificate: (self.wrap)(notarization.certificate),
@@ -112,21 +127,24 @@ impl<S: certificate::Scheme, R> Lift<S, R> {
     }
 }
 
-impl<S: certificate::Scheme, R: Clone> Clone for Lift<S, R> {
+impl<S: certificate::Scheme, A: certificate::Scheme, D, R: Clone> Clone for Lift<S, A, D, R> {
     fn clone(&self) -> Self {
         Self {
             reporter: self.reporter.clone(),
             wrap: self.wrap,
+            _digest: PhantomData,
         }
     }
 }
 
-impl<S, R> Reporter for Lift<S, R>
+impl<S, A, D, R> Reporter for Lift<S, A, D, R>
 where
     S: certificate::Scheme,
-    R: Reporter<Activity = Activity<ArchiveScheme, commonware_cryptography::sha256::Digest>>,
+    A: certificate::Scheme,
+    D: Digest,
+    R: Reporter<Activity = Activity<A, D>>,
 {
-    type Activity = Activity<S, commonware_cryptography::sha256::Digest>;
+    type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         let activity = match activity {
@@ -143,6 +161,153 @@ where
             _ => return Feedback::Ok,
         };
         self.reporter.report(activity)
+    }
+}
+
+/// Names every epoch from the configured upgrade epoch.
+///
+/// Epochs below the upgrade stay on BLS. The upgrade epoch and every epoch
+/// after it use ML-DSA. `upgrade_epoch == u64::MAX` names every epoch BLS.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanSelector {
+    /// First epoch whose certificates are ML-DSA-65.
+    pub upgrade_epoch: u64,
+}
+
+impl PlanSelector {
+    /// Selector for `plan`.
+    pub const fn new(plan: CertificatePlan) -> Self {
+        Self {
+            upgrade_epoch: plan.upgrade_epoch,
+        }
+    }
+}
+
+impl either::Selector for PlanSelector {
+    fn side(&self, epoch: Epoch) -> Option<Side> {
+        Some(CertificatePlan::side(
+            CertificatePlan {
+                upgrade_epoch: self.upgrade_epoch,
+            },
+            epoch,
+        ))
+    }
+}
+
+/// ML-DSA-65 identity of one validator, plus the committee it signs in.
+#[derive(Clone)]
+pub struct MlDsaIdentity {
+    /// This validator's certificate signing key.
+    pub signing_key: MlDsaKey,
+    /// Ed25519 name of each validator and the ML-DSA key it signs with.
+    pub participants: BiMap<ed25519::PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+}
+
+impl MlDsaIdentity {
+    /// Signing scheme for `namespace` when `signing_key` is in `participants`.
+    ///
+    /// A process that only verifies, such as a secondary, gets `None` and follows
+    /// the epoch without voting.
+    pub fn signing_scheme(&self, namespace: &[u8]) -> Option<MlDsaScheme> {
+        MlDsaScheme::signer(
+            namespace,
+            self.participants.clone(),
+            self.signing_key.clone(),
+        )
+    }
+
+    /// Signing scheme for `namespace`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `signing_key` is not one of `participants`.
+    pub fn scheme(&self, namespace: &[u8]) -> MlDsaScheme {
+        self.signing_scheme(namespace)
+            .expect("ml-dsa signing key must belong to the committee")
+    }
+
+    /// Verifier for `namespace`. It carries no private key.
+    pub fn verifier(&self, namespace: &[u8]) -> MlDsaScheme {
+        MlDsaScheme::verifier(namespace, self.participants.clone())
+    }
+}
+
+/// Committee of ML-DSA keys named by the same Ed25519 seeds the DKG uses.
+#[derive(Clone)]
+pub struct MlDsaCommittee {
+    participants: BiMap<ed25519::PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+    keys: BTreeMap<ed25519::PublicKey, MlDsaKey>,
+}
+
+impl MlDsaCommittee {
+    /// One key per seed. Seed `n` is also `ed25519::PrivateKey::from_seed(n)`.
+    pub fn from_seeds(seeds: impl IntoIterator<Item = u64>) -> Self {
+        let keys: Vec<_> = seeds
+            .into_iter()
+            .map(|seed| {
+                (
+                    ed25519::PrivateKey::from_seed(seed).public_key(),
+                    MlDsaKey::from_seed(seed),
+                )
+            })
+            .collect();
+        let participants = BiMap::try_from(
+            keys.iter()
+                .map(|(name, key)| (name.clone(), key.public_key()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("validators must have distinct ml-dsa keys");
+        Self {
+            participants,
+            keys: keys.into_iter().collect(),
+        }
+    }
+
+    /// Identity of `name`, if this committee has its signing key.
+    pub fn identity(&self, name: &ed25519::PublicKey) -> Option<MlDsaIdentity> {
+        let signing_key = self.keys.get(name)?.clone();
+        Some(MlDsaIdentity {
+            signing_key,
+            participants: self.participants.clone(),
+        })
+    }
+}
+
+/// Verifier used when no validator has opted into ML-DSA.
+///
+/// The selector never asks for it while the upgrade epoch is `u64::MAX`.
+/// The either provider still stores a right-hand scheme so the archive codec
+/// can name both sides.
+pub fn placeholder_verifier(namespace: &[u8]) -> MlDsaScheme {
+    let signing_key = MlDsaKey::from_seed(0);
+    let name = ed25519::PrivateKey::from_seed(0).public_key();
+    let participants = BiMap::try_from(vec![(name, signing_key.public_key())])
+        .expect("placeholder committee has one key");
+    MlDsaScheme::verifier(namespace, participants)
+}
+
+/// Wraps a BLS finalization as the left side of [`ConsensusArchive`].
+pub fn lift_finalization<D: Digest>(
+    finalization: Finalization<crate::Scheme, D>,
+) -> Finalization<ConsensusArchive, D> {
+    Finalization {
+        proposal: finalization.proposal,
+        certificate: either::Certificate::Left(finalization.certificate),
+    }
+}
+
+/// Returns the BLS finalization inside `finalization`.
+///
+/// An ML-DSA finalization has no BLS certificate, and the result is `None`.
+pub fn take_classical<D: Digest>(
+    finalization: Finalization<ConsensusArchive, D>,
+) -> Option<Finalization<crate::Scheme, D>> {
+    match finalization.certificate {
+        either::Certificate::Left(certificate) => Some(Finalization {
+            proposal: finalization.proposal,
+            certificate,
+        }),
+        either::Certificate::Right(_) => None,
     }
 }
 
@@ -271,9 +436,17 @@ mod tests {
 
         let plan = CertificatePlan { upgrade_epoch: 2 };
         let recorder = Recorder::default();
-        let mut left = Lift::<BlsThreshold, _>::new(recorder.clone(), either::Certificate::Left);
+        let mut left = Lift::<
+            BlsThreshold,
+            ArchiveScheme,
+            commonware_cryptography::sha256::Digest,
+            _,
+        >::new(recorder.clone(), either::Certificate::Left);
         let _ = left.report(Activity::Finalization(finalization(&bls, 1)));
-        let mut right = Lift::<MlDsaScheme, _>::new(recorder.clone(), either::Certificate::Right);
+        let mut right = Lift::<MlDsaScheme, ArchiveScheme, commonware_cryptography::sha256::Digest, _>::new(
+            recorder.clone(),
+            either::Certificate::Right,
+        );
         let _ = right.report(Activity::Finalization(finalization(&ml_dsa, 2)));
 
         let reported = recorder.0.lock();

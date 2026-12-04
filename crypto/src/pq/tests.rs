@@ -1,6 +1,6 @@
 use super::{
-    accepts_era, classical_cups, dial_era, CertificateSuite, EpochCryptography, HandshakeEra,
-    HandshakeSuite, MlDsa65Secret, UpgradingHandshake,
+    accepts_era, classical_cups, dial_era, suite_for_epoch, CertificateSuite, EpochCryptography,
+    HandshakeEra, HandshakeSuite, MlDsa65Secret, UpgradingHandshake,
 };
 use super::HandshakeError as Error;
 use commonware_cryptography::{ed25519, transcript::Summary, Signer as _};
@@ -338,4 +338,13 @@ async fn run_cups(
     let (_, mut payload) = join(dial, listen).await;
     let len = payload.remaining();
     payload.copy_to_bytes(len).to_vec()
+}
+
+#[test]
+fn handshake_suite_follows_the_upgrade_epoch() {
+    assert_eq!(suite_for_epoch(u64::MAX, 0), HandshakeSuite::Classical);
+    assert_eq!(suite_for_epoch(u64::MAX, 4), HandshakeSuite::Classical);
+    assert_eq!(suite_for_epoch(2, 1), HandshakeSuite::Classical);
+    assert_eq!(suite_for_epoch(2, 2), HandshakeSuite::Hybrid);
+    assert_eq!(suite_for_epoch(2, 3), HandshakeSuite::Hybrid);
 }

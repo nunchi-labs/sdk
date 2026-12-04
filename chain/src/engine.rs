@@ -391,7 +391,7 @@ mod tests {
     use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
     use commonware_runtime::telemetry::metrics::{raw, Registered, Registration};
     use futures::{pin_mut, task::noop_waker};
-    use nunchi_dkg::{Context as ConsensusContext, Scheme};
+    use nunchi_dkg::Context as ConsensusContext;
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Poll},
@@ -421,7 +421,7 @@ mod tests {
     where
         E: Rng + Spawner + Metrics + Clock,
     {
-        type SigningScheme = Scheme;
+        type SigningScheme = nunchi_dkg::ConsensusArchive;
         type Context = ConsensusContext;
         type Block = crate::Block<EmptyPayload>;
         type Input = ();
