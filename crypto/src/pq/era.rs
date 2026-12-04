@@ -69,23 +69,19 @@ pub const fn dial_era(epoch: u64, upgrade_epoch: u64) -> HandshakeEra {
 
 /// Whether a listener at `epoch` accepts `offered`.
 ///
-/// The dialed era is always accepted. The epoch immediately before
-/// `upgrade_epoch` and `upgrade_epoch` itself also accept the other era, so
-/// a node one epoch ahead can still finish a handshake with a node that has
-/// not switched. `upgrade_epoch == u64::MAX` accepts only the classical era.
+/// A node that has not reached the upgrade cannot tell that the rest of the
+/// network already has. Those peers dial the hybrid suite, so a configured
+/// upgrade accepts it at every epoch, including epoch 0 before
+/// [`super::UpgradingHandshake::observe_epoch`] runs. The node keeps dialing
+/// SAKE until the upgrade epoch. SAKE is accepted through that epoch and
+/// refused after it, so a peer cannot stay on the classical exchange once
+/// the upgrade has passed. `upgrade_epoch == u64::MAX` accepts only SAKE.
 pub const fn accepts_era(epoch: u64, upgrade_epoch: u64, offered: HandshakeEra) -> bool {
     if upgrade_epoch == u64::MAX {
         return matches!(offered, HandshakeEra::Classical);
     }
-    if era_tag(dial_era(epoch, upgrade_epoch)) == era_tag(offered) {
-        return true;
-    }
-    epoch == upgrade_epoch || epoch.saturating_add(1) == upgrade_epoch
-}
-
-const fn era_tag(era: HandshakeEra) -> u8 {
-    match era {
-        HandshakeEra::Classical => 0,
-        HandshakeEra::PostQuantum => 1,
+    match offered {
+        HandshakeEra::PostQuantum => true,
+        HandshakeEra::Classical => epoch <= upgrade_epoch,
     }
 }

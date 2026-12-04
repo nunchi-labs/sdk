@@ -252,7 +252,11 @@ pub enum Error {
     Rng,
 }
 
-/// Handshake that follows [`dial_era`] for the epoch stored by [`Self::observe_epoch`].
+/// Handshake that dials [`dial_era`] for the epoch stored by [`Self::observe_epoch`].
+///
+/// A configured upgrade accepts the hybrid suite at every epoch, so a peer
+/// that has already upgraded can dial a node still sitting at epoch 0. SAKE
+/// is accepted through the upgrade epoch and refused after it.
 #[derive(Clone)]
 pub struct UpgradingHandshake {
     signer: ed25519::PrivateKey,
@@ -316,6 +320,7 @@ impl UpgradingHandshake {
     /// Record the consensus epoch this process has entered.
     ///
     /// Clones share the epoch. A node that never calls this stays at epoch 0.
+    /// With an upgrade configured, that epoch still accepts a hybrid dial.
     pub fn observe_epoch(&self, epoch: u64) {
         self.epoch.store(epoch, Ordering::Release);
     }

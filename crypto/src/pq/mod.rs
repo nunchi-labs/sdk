@@ -14,8 +14,11 @@
 //! `commonware_stream::sake::Sake`. [`HandshakeSuite::Hybrid`] authenticates
 //! with ML-DSA-65 and mixes ML-KEM-768 with X25519. [`UpgradingHandshake::observe_epoch`]
 //! records the consensus epoch, and the node refuses a suite that epoch does
-//! not accept. The epoch before the upgrade and the upgrade epoch accept
-//! both. `upgrade_epoch == u64::MAX` accepts only SAKE. [`suite::SuiteManager`]
+//! not accept. A configured upgrade accepts the hybrid suite at every epoch,
+//! so a node still on SAKE, or one that has not yet learned the epoch, can
+//! finish a hybrid dial from a peer that has already upgraded. SAKE is
+//! accepted through the upgrade epoch and refused after it.
+//! `upgrade_epoch == u64::MAX` accepts only SAKE. [`suite::SuiteManager`]
 //! registers the hybrid suite underneath SAKE before the upgrade, so a node
 //! that has not switched still accepts a hybrid dial. From the upgrade epoch
 //! on it registers the hybrid suite, and SAKE stays acceptable until discovery
@@ -46,8 +49,9 @@
 //! [`UpgradingHandshake::observe_epoch`] with the consensus epoch the node has
 //! entered. Leave the upgrade epoch at `u64::MAX`, and leave discovery on
 //! `track`, to keep today's SAKE bytes. Register [`HandshakeSuite::Hybrid`]
-//! only once every validator is running this code. A node that is still on
-//! classical SAKE after the overlap window cannot complete a hybrid handshake.
+//! only once every validator is running this code. A node that is still
+//! dialing SAKE after the upgrade epoch cannot complete that dial. It can
+//! still accept the hybrid dial a peer that has upgraded opens.
 //!
 //! ML-DSA and ML-KEM here are the RustCrypto implementations. They follow
 //! FIPS 204 and FIPS 203 and have not had an independent audit. Signing is

@@ -63,10 +63,12 @@ fn ml_dsa_65_signs_verifies_and_rejects_tampering() {
 fn epoch_window_matches_the_upgrade_plan() {
     assert_eq!(dial_era(8, 10), HandshakeEra::Classical);
     assert_eq!(dial_era(10, 10), HandshakeEra::PostQuantum);
+    // Hybrid is acceptable in every epoch once an upgrade is configured.
+    // A joiner still at epoch 0 has to take the dial of a peer that moved on.
+    assert!(accepts_era(0, 10, HandshakeEra::Classical));
+    assert!(accepts_era(0, 10, HandshakeEra::PostQuantum));
     assert!(accepts_era(8, 10, HandshakeEra::Classical));
-    assert!(!accepts_era(8, 10, HandshakeEra::PostQuantum));
-    assert!(accepts_era(9, 10, HandshakeEra::Classical));
-    assert!(accepts_era(9, 10, HandshakeEra::PostQuantum));
+    assert!(accepts_era(8, 10, HandshakeEra::PostQuantum));
     assert!(accepts_era(10, 10, HandshakeEra::Classical));
     assert!(accepts_era(10, 10, HandshakeEra::PostQuantum));
     assert!(!accepts_era(11, 10, HandshakeEra::Classical));
@@ -92,10 +94,17 @@ fn epoch_window_matches_the_upgrade_plan() {
 #[test]
 fn handshake_agrees_across_the_epoch_upgrade() {
     deterministic::Runner::seeded(42).start(|context| async move {
-        // Before the overlap, only SAKE completes.
+        // Before the upgrade the node dials SAKE. That handshake completes.
         let (dialer, listener) = pair(1, 2, 10);
         dialer.observe_epoch(8);
         listener.observe_epoch(8);
+        let (dialed, listened) = run_handshake(&context, dialer, listener).await;
+        assert_eq!(dialed.unwrap(), listened.unwrap());
+
+        // A joiner that has not observed an epoch still accepts the hybrid
+        // dial of a peer that has already upgraded.
+        let (dialer, listener) = pair(5, 6, 10);
+        dialer.observe_epoch(11);
         let (dialed, listened) = run_handshake(&context, dialer, listener).await;
         assert_eq!(dialed.unwrap(), listened.unwrap());
 
