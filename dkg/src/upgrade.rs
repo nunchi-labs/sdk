@@ -18,7 +18,6 @@ use commonware_consensus::{
     simplex::{
         scheme::{
             self,
-            bls12381_multisig,
             either::{self, Side},
         },
         types::{Activity, Finalization, Notarization},
@@ -27,30 +26,26 @@ use commonware_consensus::{
     Reporter,
 };
 use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    certificate,
-    ed25519,
+    certificate, ed25519,
     ml_dsa::{self, MlDsa65},
 };
 use std::sync::Arc;
 
-/// BLS12-381 multisignature over participants named by an Ed25519 key.
+/// BLS12-381 threshold certificates the DKG orchestrator signs.
 ///
-/// This is the classical side of [`ArchiveScheme`]. It is the certificate
-/// shape Commonware's upgrade example stores next to ML-DSA. The DKG engine
-/// itself still signs [`crate::Scheme`], the threshold scheme, and a chain
-/// that adopts this archive wraps those certificates the same way.
-pub type BlsMultisig = bls12381_multisig::Scheme<ed25519::PublicKey, MinSig>;
+/// This is [`crate::Scheme`], the classical side of [`ArchiveScheme`].
+/// [`Lift`] wraps those certificates onto [`either::Certificate::Left`].
+pub type BlsThreshold = crate::Scheme;
 
 /// ML-DSA-65 certificates over the same Ed25519 participant names.
 pub type MlDsaScheme = scheme::ml_dsa::Scheme<ed25519::PublicKey, MlDsa65>;
 
 /// Scheme marshal runs on. It verifies both certificate kinds and never signs.
-pub type ArchiveScheme = either::Scheme<BlsMultisig, MlDsaScheme>;
+pub type ArchiveScheme = either::Scheme<BlsThreshold, MlDsaScheme>;
 
 /// Certificate of either scheme, encoded exactly as that scheme encodes it.
 pub type ArchiveCertificate = either::Certificate<
-    <BlsMultisig as certificate::Verifier>::Certificate,
+    <BlsThreshold as certificate::Verifier>::Certificate,
     <MlDsaScheme as certificate::Verifier>::Certificate,
 >;
 
@@ -159,10 +154,10 @@ pub fn schedule() -> either::Schedule {
 /// Verifier provider for a schedule this process has already named.
 pub fn provider(
     schedule: either::Schedule,
-    bls: BlsMultisig,
+    bls: BlsThreshold,
     ml_dsa: MlDsaScheme,
 ) -> either::Provider<
-    certificate::ConstantProvider<BlsMultisig, Epoch>,
+    certificate::ConstantProvider<BlsThreshold, Epoch>,
     certificate::ConstantProvider<MlDsaScheme, Epoch>,
 > {
     either::Provider::new(
@@ -184,48 +179,23 @@ mod tests {
         Epochable as _,
     };
     use commonware_cryptography::{
-        bls12381::primitives::{group::Private, ops, variant::Variant},
+        bls12381::{
+            dkg::feldman_desmedt::deal,
+            primitives::{sharing::Mode, variant::MinSig},
+        },
         certificate::Provider as _,
-        Hasher as _, Sha256, Signer as _,
+        Hasher as _, Sha256, Signer,
     };
-    use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
-    use commonware_utils::{non_empty, ordered::BiMap, sync::Mutex, test_rng, TestRng};
+    use commonware_utils::{
+        non_empty,
+        ordered::{BiMap, Set},
+        sync::Mutex,
+        test_rng, N3f1,
+    };
     use std::sync::Arc;
 
     const NAMESPACE: &[u8] = b"_NUNCHI_CERTIFICATE_UPGRADE";
-
-    struct Keys {
-        name: ed25519::PrivateKey,
-        bls: Private,
-        ml_dsa: MlDsaKey,
-    }
-
-    impl Keys {
-        fn from_seed(seed: u64) -> Self {
-            Self {
-                name: ed25519::PrivateKey::from_seed(seed),
-                bls: Private::random(TestRng::new(seed)),
-                ml_dsa: MlDsaKey::from_seed(seed),
-            }
-        }
-    }
-
-    fn participants(keys: &[Keys]) -> (BiMap<ed25519::PublicKey, <MinSig as Variant>::Public>, BiMap<ed25519::PublicKey, ml_dsa::PublicKey<MlDsa65>>) {
-        let bls = BiMap::try_from(
-            keys.iter()
-                .map(|key| (key.name.public_key(), ops::compute_public::<MinSig>(&key.bls)))
-                .collect::<Vec<_>>(),
-        )
-        .expect("validators must have distinct keys");
-        let ml_dsa = BiMap::try_from(
-            keys.iter()
-                .map(|key| (key.name.public_key(), key.ml_dsa.public_key()))
-                .collect::<Vec<_>>(),
-        )
-        .expect("validators must have distinct keys");
-        (bls, ml_dsa)
-    }
 
     fn finalization<S: scheme::Scheme<commonware_cryptography::sha256::Digest>>(
         schemes: &[S],
@@ -256,31 +226,52 @@ mod tests {
         }
     }
 
-    /// A BLS finalization and an ML-DSA finalization land in one reporter, each
-    /// verifies in its own epoch, and the BLS certificate does not verify once
-    /// the schedule has moved that epoch to ML-DSA.
+    /// A threshold finalization and an ML-DSA finalization land in one reporter,
+    /// each verifies in its own epoch, and the threshold certificate does not
+    /// verify once the schedule has moved that epoch to ML-DSA.
     #[test]
     fn bls_then_ml_dsa_certificates_share_one_schedule() {
-        let keys: Vec<_> = (0..4).map(Keys::from_seed).collect();
-        let (bls_keys, ml_dsa_keys) = participants(&keys);
-        let bls: Vec<_> = keys
+        let names: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
+        let ml_dsa_secrets: Vec<_> = (0..4).map(MlDsaKey::from_seed).collect();
+        let participants = Set::from_iter_dedup(names.iter().map(Signer::public_key));
+        let (output, shares) =
+            deal::<MinSig, _, N3f1>(&mut test_rng(), Mode::NonZeroCounter, participants.clone())
+                .expect("the dealing must succeed");
+        let bls: Vec<_> = names
             .iter()
-            .map(|key| {
-                BlsMultisig::signer(NAMESPACE, bls_keys.clone(), key.bls.clone())
-                    .expect("the bls key must belong to the committee")
+            .map(|name| {
+                let share = shares
+                    .get_value(&name.public_key())
+                    .expect("every participant receives a share")
+                    .clone();
+                BlsThreshold::signer(
+                    NAMESPACE,
+                    participants.clone(),
+                    output.public().clone(),
+                    share,
+                )
+                .expect("the share must belong to the committee")
             })
             .collect();
-        let ml_dsa: Vec<_> = keys
+        let ml_dsa_keys = BiMap::try_from(
+            names
+                .iter()
+                .zip(&ml_dsa_secrets)
+                .map(|(name, key)| (name.public_key(), key.public_key()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("validators must have distinct keys");
+        let ml_dsa: Vec<_> = ml_dsa_secrets
             .iter()
             .map(|key| {
-                MlDsaScheme::signer(NAMESPACE, ml_dsa_keys.clone(), key.ml_dsa.clone())
+                MlDsaScheme::signer(NAMESPACE, ml_dsa_keys.clone(), key.clone())
                     .expect("the ml-dsa key must belong to the committee")
             })
             .collect();
 
         let plan = CertificatePlan { upgrade_epoch: 2 };
         let recorder = Recorder::default();
-        let mut left = Lift::<BlsMultisig, _>::new(recorder.clone(), either::Certificate::Left);
+        let mut left = Lift::<BlsThreshold, _>::new(recorder.clone(), either::Certificate::Left);
         let _ = left.report(Activity::Finalization(finalization(&bls, 1)));
         let mut right = Lift::<MlDsaScheme, _>::new(recorder.clone(), either::Certificate::Right);
         let _ = right.report(Activity::Finalization(finalization(&ml_dsa, 2)));
@@ -308,7 +299,7 @@ mod tests {
         assert_eq!(plan.side(Epoch::new(2)), Side::Right);
         let provider = provider(
             schedule.clone(),
-            BlsMultisig::verifier(NAMESPACE, bls_keys),
+            BlsThreshold::verifier(NAMESPACE, participants, output.public().clone()),
             MlDsaScheme::verifier(NAMESPACE, ml_dsa_keys),
         );
         let mut rng = test_rng();
