@@ -1,12 +1,13 @@
 use crate::{
     multisig_account_id, AccountPolicy, Address, CoinDB, CoinId, CoinSpec, FeeConfig, Ledger,
-    LedgerError, MultisigPolicy,
+    LedgerError, MultisigPolicy, TokenFactory,
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_formatting::{from_hex, hex};
 use nunchi_crypto::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// JSON-facing coin module genesis state.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,7 +92,12 @@ impl MultisigPolicyGenesis {
 
 impl<D: CoinDB> Ledger<D> {
     /// Seed coin state from genesis while preserving ledger invariants.
+    ///
+    /// Validates every policy, token spec, allocation, and fee reference before
+    /// writing any state so a malformed genesis never leaves partial mutations.
     pub async fn apply_genesis(&mut self, genesis: &CoinsGenesis) -> Result<(), LedgerError> {
+        let mut policies = Vec::with_capacity(genesis.account_policies.len());
+        let mut planned_policies: BTreeMap<Address, AccountPolicy> = BTreeMap::new();
         for account in &genesis.account_policies {
             let policy = account.policy.policy()?;
             if account.account_id != multisig_account_id(&policy) {
@@ -99,11 +105,88 @@ impl<D: CoinDB> Ledger<D> {
                     account.account_id.clone(),
                 )));
             }
-            self.register_account_policy(
-                account.account_id.clone(),
-                AccountPolicy::Multisig(policy),
-            )
-            .await?;
+            let wrapped = AccountPolicy::Multisig(policy);
+            if let Some(existing) = self.db().account_policy(&account.account_id).await? {
+                if existing != wrapped {
+                    return Err(LedgerError::AccountPolicyMismatch(Box::new(
+                        account.account_id.clone(),
+                    )));
+                }
+            }
+            if let Some(existing) = planned_policies.get(&account.account_id) {
+                if existing != &wrapped {
+                    return Err(LedgerError::AccountPolicyMismatch(Box::new(
+                        account.account_id.clone(),
+                    )));
+                }
+            } else {
+                planned_policies.insert(account.account_id.clone(), wrapped.clone());
+            }
+            policies.push((account.account_id.clone(), wrapped));
+        }
+
+        if let Some(fees) = &genesis.fees {
+            if fees.token >= genesis.tokens.len() {
+                return Err(LedgerError::InvalidGenesis(format!(
+                    "fee token index {} out of range ({} tokens)",
+                    fees.token,
+                    genesis.tokens.len()
+                )));
+            }
+        }
+
+        let mut factory = TokenFactory::with_nonce(self.db().factory_nonce().await?);
+        let mut planned_coins = BTreeSet::new();
+        let mut planned_balances: BTreeMap<(Address, CoinId), u128> = BTreeMap::new();
+        for token in &genesis.tokens {
+            let def = factory.create(token.issuer.clone(), token.spec.clone())?;
+            if !planned_coins.insert(def.id) || self.db().token(&def.id).await?.is_some() {
+                return Err(LedgerError::DuplicateToken(def.id));
+            }
+            if token.allocations.is_empty() {
+                if def.total_supply > 0 {
+                    let key = (token.issuer.clone(), def.id);
+                    let current = match planned_balances.get(&key) {
+                        Some(&bal) => bal,
+                        None => self.db().balance(&token.issuer, &def.id).await?,
+                    };
+                    let next = current
+                        .checked_add(def.total_supply)
+                        .ok_or(LedgerError::BalanceOverflow)?;
+                    planned_balances.insert(key, next);
+                }
+            } else {
+                let mut total = 0u128;
+                for allocation in &token.allocations {
+                    if allocation.amount == 0 {
+                        return Err(LedgerError::InvalidAmount);
+                    }
+                    total = total
+                        .checked_add(allocation.amount)
+                        .ok_or(LedgerError::BalanceOverflow)?;
+                }
+                if total != def.total_supply {
+                    return Err(LedgerError::AllocationSumMismatch {
+                        expected: def.total_supply,
+                        actual: total,
+                    });
+                }
+                for allocation in &token.allocations {
+                    let key = (allocation.account.clone(), def.id);
+                    let current = match planned_balances.get(&key) {
+                        Some(&bal) => bal,
+                        None => self.db().balance(&allocation.account, &def.id).await?,
+                    };
+                    let next = current
+                        .checked_add(allocation.amount)
+                        .ok_or(LedgerError::BalanceOverflow)?;
+                    planned_balances.insert(key, next);
+                }
+            }
+        }
+
+        for (account_id, policy) in policies {
+            self.register_account_policy(account_id, policy).await?;
         }
 
         let mut coins = Vec::with_capacity(genesis.tokens.len());
@@ -122,15 +205,9 @@ impl<D: CoinDB> Ledger<D> {
         }
 
         if let Some(fees) = &genesis.fees {
-            let coin = coins.get(fees.token).ok_or_else(|| {
-                LedgerError::InvalidGenesis(format!(
-                    "fee token index {} out of range ({} tokens)",
-                    fees.token,
-                    coins.len()
-                ))
-            })?;
+            let coin = coins[fees.token];
             self.set_fee_config(&FeeConfig {
-                coin: *coin,
+                coin,
                 collector: fees.collector.clone(),
                 base: fees.base,
                 per_byte: fees.per_byte,

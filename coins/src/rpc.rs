@@ -6,7 +6,7 @@ mod mempool;
 pub use mempool::{
     register_mempool, CoinMempoolServer, CoinsMempoolRpc, MempoolIngress, SubmitTransactionParams,
     SubmitTransactionResponse, SubmitTransactionResult, SubmitTransactionsParams,
-    SubmitTransactionsResponse, TransactionStatusResponse,
+    SubmitTransactionsResponse, TransactionStatusResponse, MAX_SUBMIT_BATCH_SIZE,
 };
 
 use std::sync::Arc;

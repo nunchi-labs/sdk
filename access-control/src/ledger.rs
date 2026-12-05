@@ -108,10 +108,10 @@ impl<D: AccessControlDB> AccessControlLedger<D> {
     }
 
     pub async fn apply_transaction(&mut self, tx: &Transaction) -> Result<(), AccessControlError> {
-        tx.verify()?;
         if !matches!(tx.authorization, Authorization::Single { .. }) {
             return Err(AccessControlError::UnsupportedAuthorization);
         }
+        tx.verify()?;
 
         let expected = self.db.nonce(&tx.account_id).await?;
         if tx.payload.nonce != expected {
