@@ -268,8 +268,8 @@ pub struct QmdbState<E: Context> {
 ///
 /// `apply_batch` and `commit` consume the database and return it only when they finish. Those
 /// futures stay in [`Flush`] until they complete, so cancelling [`CommitState::commit`] does not
-/// drop the only handle. A storage error inside the database still destroys the handle; staged
-/// writes from that flush are put back.
+/// drop the only handle. A storage error inside the database still destroys the handle. Staged
+/// writes cannot be committed after that, so they are dropped and later reads fail.
 struct StateInner<E: Context> {
     db: Option<Arc<QmdbBackend<E>>>,
     flush: Option<Flush>,
@@ -287,6 +287,9 @@ struct StateInner<E: Context> {
     /// The flush stays parked until at least this many readers are waiting.
     #[cfg(test)]
     release_after: Arc<AtomicUsize>,
+    /// When set, the next flush drops the database and returns an error instead of committing.
+    #[cfg(test)]
+    fail_flush: Arc<AtomicBool>,
 }
 
 /// One in-flight `apply_batch`/`commit`.
@@ -298,7 +301,7 @@ type SharedFlush =
 
 struct Flush {
     shared: SharedFlush,
-    /// Writes moved out of the overlay for the in-flight batch. Restored if the flush fails.
+    /// Writes moved out of the overlay for the in-flight batch. Dropped if the flush fails.
     pending: BTreeMap<Digest, Option<Vec<u8>>>,
 }
 
@@ -396,6 +399,8 @@ impl<E: Context + Spawner> QmdbState<E> {
                 flush_waiters: Arc::new(AtomicUsize::new(0)),
                 #[cfg(test)]
                 release_after: Arc::new(AtomicUsize::new(1)),
+                #[cfg(test)]
+                fail_flush: Arc::new(AtomicBool::new(false)),
             })),
         })
     }
@@ -437,12 +442,18 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
         self.lock().release_after.store(waiters, Ordering::Release);
     }
 
+    /// Make the next flush drop the database and fail, as a storage error inside commit does.
+    #[cfg(test)]
+    pub(crate) fn fail_next_flush(&self) {
+        self.lock().fail_flush.store(true, Ordering::Release);
+    }
+
     /// Finish a flush left on `self` when an earlier commit was cancelled.
     ///
     /// Callers clone one shared future and await it. The future installs the database before it
     /// resolves, and every clone receives that result, so dropping one reader cannot drop the
     /// handle or strand the others. On failure the database implementation has already destroyed
-    /// the handle; staged writes from that flush are put back.
+    /// the handle, so staged writes are dropped instead of being served from the overlay.
     fn drive_flush(&self) -> impl Future<Output = Result<Digest, StateError>> + Send + '_ {
         let shared = self.lock().flush.as_ref().map(|flush| flush.shared.clone());
         #[cfg(test)]
@@ -499,6 +510,8 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
         let flush_waiters = Arc::clone(&inner.flush_waiters);
         #[cfg(test)]
         let release_after = Arc::clone(&inner.release_after);
+        #[cfg(test)]
+        let fail_flush = Arc::clone(&inner.fail_flush);
         let shared = async move {
             // Park once so a test can drop `commit` after this future owns the database and
             // before `apply_batch`/`commit` run. Later polls stay pending until enough readers
@@ -521,6 +534,16 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
                 })
                 .await;
             }
+            // A test failure stands in for a journal error: the database future consumes `db`
+            // and does not return it. Production always runs `start`.
+            #[cfg(test)]
+            let committed = if fail_flush.swap(false, Ordering::AcqRel) {
+                drop(db);
+                Err(unavailable())
+            } else {
+                start(db).await
+            };
+            #[cfg(not(test))]
             let committed = start(db).await;
             // The state can be gone if every owner dropped it while this flush was running.
             let Some(state) = state.upgrade() else {
@@ -530,11 +553,6 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
                 };
             };
             let mut inner = state.lock();
-            let pending = inner
-                .flush
-                .as_mut()
-                .map(|flush| std::mem::take(&mut flush.pending))
-                .unwrap_or_default();
             let result = match committed {
                 Ok(db) => {
                     inner.root = db.root();
@@ -543,10 +561,11 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
                     inner.db = Some(Arc::new(db));
                     Ok(inner.root)
                 }
+                // The handle is gone, so overlay values from this flush and any writes staged
+                // during it can never be committed. Drop them rather than serving a root that
+                // does not cover them.
                 Err(err) => {
-                    for (key, value) in pending {
-                        inner.overlay.entry(key).or_insert(value);
-                    }
+                    inner.overlay.clear();
                     Err(err)
                 }
             };
@@ -570,6 +589,11 @@ impl<E: Context + Spawner + 'static> StateStore for QmdbState<E> {
     async fn get(&self, key: &Digest) -> Result<Option<Vec<u8>>, StateError> {
         let staged = {
             let inner = self.lock();
+            // No database and no flush in flight means a commit already failed and destroyed
+            // the handle. Overlay entries staged after that are not readable state.
+            if inner.db.is_none() && inner.flush.is_none() {
+                return Err(unavailable());
+            }
             inner.overlay.get(key).cloned().or_else(|| {
                 inner
                     .flush
@@ -644,7 +668,7 @@ impl<E: Context + Spawner + 'static> CommitState for QmdbState<E> {
 
         // `apply_batch` and `commit` consume the database across an await. The future is stored on
         // `self` before this method awaits it, so cancelling `commit` does not drop the handle.
-        // Overlay keys move with that future and are restored if the flush returns an error.
+        // Overlay keys move with that future and are dropped if the flush returns an error.
         self.install_flush(keys, |mut db| async move {
             if let Some(batch) = batch {
                 db = db.apply_batch(batch).await.map_err(backend_err)?;

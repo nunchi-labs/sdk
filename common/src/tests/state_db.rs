@@ -355,3 +355,44 @@ fn state_commit_cancellation_during_flush_keeps_the_database() {
         );
     });
 }
+
+#[test]
+fn state_commit_failure_drops_the_database_and_rejects_reads() {
+    deterministic::Runner::timed(std::time::Duration::from_secs(10)).start(|context| async move {
+        let mut state = QmdbState::init(context, "state-flush-fail")
+            .await
+            .expect("init state");
+        let committed = Namespace::new(b"test-ns").key(0u8, b"committed");
+        state.set(committed, b"kept".to_vec());
+        let root = state.commit().await.expect("commit");
+        assert_eq!(state.root(), root);
+
+        let pending = Namespace::new(b"test-ns").key(0u8, b"pending");
+        state.set(pending, b"staged".to_vec());
+        state.fail_next_flush();
+        let err = state.commit().await.expect_err("flush consumes the database");
+        assert!(matches!(err, StateError::Backend(_)));
+        assert_eq!(state.root(), root);
+
+        // The failed batch and any later write are not readable: the handle is gone, and the
+        // last root does not cover them.
+        assert!(matches!(
+            state.get(&pending).await,
+            Err(StateError::Backend(_))
+        ));
+        assert!(matches!(
+            state.get(&committed).await,
+            Err(StateError::Backend(_))
+        ));
+        let later = Namespace::new(b"test-ns").key(0u8, b"later");
+        state.set(later, b"after".to_vec());
+        assert!(matches!(
+            state.get(&later).await,
+            Err(StateError::Backend(_))
+        ));
+        assert!(matches!(
+            state.commit().await,
+            Err(StateError::Backend(_))
+        ));
+    });
+}
