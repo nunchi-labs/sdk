@@ -120,12 +120,12 @@ impl Node {
     /// under the lock deadlocks that pair and freezes every other node sharing the dashboard.
     pub fn stop_shared(node: &Arc<Mutex<Self>>) {
         let child = {
-            let mut node = node.lock().unwrap();
+            let mut node = node.lock().unwrap_or_else(|error| error.into_inner());
             node.detach_child()
         };
         if let Some(child) = child {
             reap_child(child);
-            let mut node = node.lock().unwrap();
+            let mut node = node.lock().unwrap_or_else(|error| error.into_inner());
             node.status = NodeStatus::Stopped;
             node.add_log("stopped");
         }
@@ -155,6 +155,14 @@ impl Node {
                 self.status = NodeStatus::Error;
                 self.add_log(format!("failed to inspect process: {error}"));
             }
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            reap_child(child);
         }
     }
 }
@@ -253,5 +261,21 @@ mod tests {
         handle.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(node.lock().unwrap().status, NodeStatus::Stopped);
+    }
+
+    #[test]
+    fn drop_reaps_a_running_child() {
+        let mut node = Node::new(spec("sleep", &["30"]));
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        node.child = Some(child);
+
+        let started = Instant::now();
+        drop(node);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

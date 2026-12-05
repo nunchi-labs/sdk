@@ -141,8 +141,14 @@ function hostname(origin: string): string {
   }
 }
 
-function faviconUrl(origin: string): string {
-  return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname(origin))}&sz=32`;
+function SiteBadge({ origin }: { origin: string }) {
+  const host = hostname(origin);
+  const initial = host.replace(/^www\./i, "").charAt(0).toUpperCase() || "?";
+  return (
+    <div className="siteFavicon" aria-hidden="true">
+      {initial}
+    </div>
+  );
 }
 
 function groupActivityByDate(items: SubmittedTx[]): { label: string; items: SubmittedTx[] }[] {
@@ -2870,7 +2876,7 @@ function ApproveConnection({ requestId }: { requestId: string }) {
   return (
     <div className="container approval">
       <div className="approvalHeader">
-        <img className="siteFavicon" src={faviconUrl(pending.origin)} alt="" />
+        <SiteBadge origin={pending.origin} />
         <div>
           <div className="approvalTitle">Connect to site</div>
           <div className="approvalOrigin">{hostname(pending.origin)}</div>
@@ -2973,7 +2979,7 @@ function ApproveTransaction({ requestId }: { requestId: string }) {
   return (
     <div className="container approval">
       <div className="approvalHeader">
-        <img className="siteFavicon" src={faviconUrl(pending.origin)} alt="" />
+        <SiteBadge origin={pending.origin} />
         <div>
           <div className="approvalTitle">{submit ? "Send transaction" : "Sign transaction"}</div>
           <div className="approvalOrigin">{hostname(pending.origin)}</div>

@@ -23,6 +23,23 @@ const TTL_MS = 30 * 60_000;
 
 const cache = new Map<string, { at: number; info: TokenInfo | null }>();
 
+const X_HANDLE_PATTERN = /^[A-Za-z0-9_]{1,30}$/;
+
+function safeExternalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getTokenInfo(coinId: string): Promise<TokenInfo | null> {
   const token = TOKENS.find((entry) => entry.coinId === coinId);
   const geckoId = token ? COINGECKO_IDS[token.symbol] : undefined;
@@ -49,12 +66,13 @@ export async function getTokenInfo(coinId: string): Promise<TokenInfo | null> {
     };
 
     const links: TokenInfo["links"] = [];
-    const homepage = body.links?.homepage?.find(Boolean);
+    const homepage = body.links?.homepage?.map(safeExternalUrl).find(Boolean);
     if (homepage) links.push({ label: "Website", url: homepage });
-    const chat = body.links?.chat_url?.find(Boolean);
+    const chat = body.links?.chat_url?.map(safeExternalUrl).find(Boolean);
     if (chat) links.push({ label: "Community", url: chat });
-    if (body.links?.twitter_screen_name) {
-      links.push({ label: "X", url: `https://x.com/${body.links.twitter_screen_name}` });
+    const handle = body.links?.twitter_screen_name?.trim();
+    if (handle && X_HANDLE_PATTERN.test(handle)) {
+      links.push({ label: "X", url: `https://x.com/${handle}` });
     }
 
     const info: TokenInfo = {

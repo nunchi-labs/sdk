@@ -1,8 +1,10 @@
 import { describe, it, expect } from "vitest";
 import type { Message, MessageType, Response } from "./types";
 import {
+  APPROVAL_TIMEOUT_MS,
   AUTO_LOCK_MS,
   LOCKOUT_DURATION,
+  MAX_PENDING_PER_ORIGIN,
   NONCE_CURSOR_STORAGE,
   MAX_UNLOCK_ATTEMPTS,
   MIN_PASSWORD_LENGTH,
@@ -1059,5 +1061,55 @@ describe("amount and policy validation", () => {
     expect(tooHigh.success).toBe(false);
     expect(tooHigh.error).toBe("This wallet can only authorize a one-signature policy");
     expect(harness.rpcCalls).toEqual([]);
+  });
+});
+
+describe("pending request caps, expiry, and lockout serialization", () => {
+  it("caps pending approval requests per origin", async () => {
+    const harness = createHarness();
+    expect((await createWallet(harness.wallet)).success).toBe(true);
+    const pending: Array<Promise<Response>> = [];
+    for (let i = 0; i < MAX_PENDING_PER_ORIGIN; i++) {
+      pending.push(send(harness.wallet, "REQUEST_CONNECTION", page, {}));
+    }
+    const overflow = await send(harness.wallet, "REQUEST_CONNECTION", page, {});
+    expect(overflow.success).toBe(false);
+    expect(overflow.error).toBe("Too many pending requests from this site");
+
+    harness.wallet.shutdown();
+    void pending;
+  });
+
+  it("drops expired persisted pending requests on service-worker restart", async () => {
+    const harness = createHarness();
+    const expiredId = "conn-" + "11".repeat(16);
+    const freshId = "conn-" + "22".repeat(16);
+    await harness.storage.set({
+      pendingConnections: [
+        { id: expiredId, origin: PAGE_ORIGIN, timestamp: harness.clock.now() - APPROVAL_TIMEOUT_MS - 1 },
+        { id: freshId, origin: PAGE_ORIGIN, timestamp: harness.clock.now() - 1000 },
+      ],
+    });
+
+    const expired = await send(harness.wallet, "GET_PENDING_REQUEST", popup, { requestId: expiredId });
+    expect(expired.success).toBe(false);
+
+    const fresh = await send(harness.wallet, "GET_PENDING_REQUEST", popup, { requestId: freshId });
+    expect(fresh.success).toBe(true);
+    harness.wallet.shutdown();
+  });
+
+  it("serializes concurrent unlock attempts so lockout cannot be raced", async () => {
+    const harness = createHarness();
+    expect((await createWallet(harness.wallet)).success).toBe(true);
+    expect((await send(harness.wallet, "LOCK_WALLET", popup)).success).toBe(true);
+
+    const attempts = await Promise.all(
+      Array.from({ length: MAX_UNLOCK_ATTEMPTS + 2 }, () =>
+        send(harness.wallet, "UNLOCK_WALLET", popup, { password: "wrong-password" })
+      )
+    );
+    const lockoutErrors = attempts.filter((res) => res.error?.includes("Too many failed attempts"));
+    expect(lockoutErrors.length).toBe(2);
   });
 });

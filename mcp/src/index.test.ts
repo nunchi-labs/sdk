@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Env } from "./env.d.ts";
 import { handleIndexWrite } from "./index-write.ts";
+import { buildFTSQuery, isAllowedMcpOrigin, isSafeRef } from "./utils.ts";
 
 function env(token: string | undefined, db: D1Database): Env {
   return {
@@ -166,7 +167,13 @@ describe("POST /__index", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ files: 1 });
-    expect(queries.some((sql) => sql.startsWith("INSERT OR REPLACE INTO files"))).toBe(true);
+    expect(
+      queries.some(
+        (sql) =>
+          sql.startsWith("INSERT INTO files (version, path, content) VALUES") &&
+          sql.includes("ON CONFLICT(version, path) DO UPDATE SET content = excluded.content")
+      )
+    ).toBe(true);
     expect(response.headers.get("access-control-allow-origin")).toBeNull();
   });
 
@@ -196,5 +203,51 @@ describe("POST /__index", () => {
     );
 
     expect(response.status).toBe(400);
+  });
+
+  it("validates batch files and prune keep before mutating the database", async () => {
+    const badBatch = await indexResponse(
+      "http://127.0.0.1:8787/__index",
+      "POST",
+      { "content-type": "application/json", authorization: "Bearer secret" },
+      "secret",
+      untouchedDb(),
+      JSON.stringify({ op: "batch", version: "HEAD", reset: true, files: "not-an-array" })
+    );
+    expect(badBatch.status).toBe(400);
+
+    const badPrune = await indexResponse(
+      "http://127.0.0.1:8787/__index",
+      "POST",
+      { "content-type": "application/json", authorization: "Bearer secret" },
+      "secret",
+      untouchedDb(),
+      JSON.stringify({ op: "prune", keep: "HEAD" })
+    );
+    expect(badPrune.status).toBe(400);
+  });
+});
+
+describe("MCP query and origin hardening", () => {
+  it("quotes FTS5 operators in word mode and enforces length limits", () => {
+    const { ftsQuery } = buildFTSQuery("transfer OR NOT path:secret", "word");
+    expect(ftsQuery).toBe('"transfer"* "OR"* "NOT"* "path"* "secret"*');
+
+    const tooLong = buildFTSQuery("a".repeat(300), "word");
+    expect(tooLong.ftsQuery).toBeNull();
+  });
+
+  it("allows missing or localhost origins and rejects remote origins", () => {
+    expect(isAllowedMcpOrigin(null)).toBe(true);
+    expect(isAllowedMcpOrigin("http://127.0.0.1:3000")).toBe(true);
+    expect(isAllowedMcpOrigin("http://localhost:8787")).toBe(true);
+    expect(isAllowedMcpOrigin("https://evil.example")).toBe(false);
+    expect(isAllowedMcpOrigin("null")).toBe(false);
+  });
+
+  it("rejects option-like git refs", () => {
+    expect(isSafeRef("HEAD")).toBe(true);
+    expect(isSafeRef("release/1.0")).toBe(true);
+    expect(isSafeRef("--upload-pack=evil")).toBe(false);
   });
 });

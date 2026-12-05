@@ -1,4 +1,6 @@
-use commonware_codec::{DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    Copying, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
+};
 use commonware_cryptography::{sha256::Digest, Hasher, Sha256};
 use nunchi_coins::{
     multisig_account_id, CoinId, CoinOperation, CoinSpec, MultisigPolicy, TokenFactory, TokenName,
@@ -50,15 +52,23 @@ impl Address {
     }
 
     pub fn from_bech32(value: &str) -> Result<Self, String> {
-        let (hrp, bytes) = bech32::decode(value).map_err(|e| e.to_string())?;
+        let parsed = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(value)
+            .map_err(|e| e.to_string())?;
+        let hrp = parsed.hrp();
         if hrp.as_str() != ADDRESS_HRP {
             return Err(format!("wrong HRP: expected {}, got {}", ADDRESS_HRP, hrp));
         }
+        let bytes: Vec<u8> = parsed.byte_iter().collect();
         if bytes.len() != 32 {
             return Err(format!("wrong length: expected 32, got {}", bytes.len()));
         }
         let mut digest_bytes = [0u8; 32];
         digest_bytes.copy_from_slice(&bytes);
+        let canonical =
+            bech32::encode::<bech32::Bech32>(hrp, &digest_bytes).map_err(|e| e.to_string())?;
+        if canonical != value.to_ascii_lowercase() {
+            return Err("non-canonical bech32 encoding".to_string());
+        }
         Ok(Self(Digest::from(digest_bytes)))
     }
 }
@@ -94,17 +104,31 @@ pub struct KeyPair {
     pub address: String,
 }
 
+const MAX_KEYGEN_ATTEMPTS: usize = 64;
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference inside `bytes`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[wasm_bindgen]
 pub fn generate_ed25519_keypair() -> Result<JsValue, JsValue> {
     let mut entropy = [0u8; 32];
     getrandom::getrandom(&mut entropy).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    
-    let mut encoded = Vec::with_capacity(33);
-    encoded.push(1);
-    encoded.extend_from_slice(&entropy);
-    
-    let private_key = PrivateKey::decode(encoded)
-        .map_err(|e| JsValue::from_str(&format!("failed to decode key: {}", e)))?;
+
+    let mut encoded = [0u8; 33];
+    encoded[0] = 1;
+    encoded[1..].copy_from_slice(&entropy);
+    zeroize_bytes(&mut entropy);
+
+    let decoded = PrivateKey::decode(Copying(encoded.as_slice()));
+    zeroize_bytes(&mut encoded);
+
+    let private_key =
+        decoded.map_err(|e| JsValue::from_str(&format!("failed to decode key: {}", e)))?;
     let public_key = private_key.public_key();
     let address = Address::external(&public_key);
 
@@ -121,14 +145,25 @@ pub fn generate_ed25519_keypair() -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn generate_secp256r1_keypair() -> Result<JsValue, JsValue> {
     let mut entropy = [0u8; 32];
-    getrandom::getrandom(&mut entropy).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    
-    let mut encoded = Vec::with_capacity(33);
-    encoded.push(2);
-    encoded.extend_from_slice(&entropy);
-    
-    let private_key = PrivateKey::decode(encoded)
-        .map_err(|e| JsValue::from_str(&format!("failed to decode key: {}", e)))?;
+    let mut encoded = [0u8; 33];
+    let mut private_key = None;
+
+    for _ in 0..MAX_KEYGEN_ATTEMPTS {
+        getrandom::getrandom(&mut entropy).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        encoded[0] = 2;
+        encoded[1..].copy_from_slice(&entropy);
+        zeroize_bytes(&mut entropy);
+
+        let decoded = PrivateKey::decode(Copying(encoded.as_slice()));
+        zeroize_bytes(&mut encoded);
+        if let Ok(key) = decoded {
+            private_key = Some(key);
+            break;
+        }
+    }
+
+    let private_key =
+        private_key.ok_or_else(|| JsValue::from_str("failed to generate valid secp256r1 key"))?;
     let public_key = private_key.public_key();
     let address = Address::external(&public_key);
 
@@ -144,10 +179,12 @@ pub fn generate_secp256r1_keypair() -> Result<JsValue, JsValue> {
 
 #[wasm_bindgen]
 pub fn import_private_key(private_key_hex: &str) -> Result<JsValue, JsValue> {
-    let bytes = hex::decode(private_key_hex)
+    let mut bytes = hex::decode(private_key_hex)
         .map_err(|e| JsValue::from_str(&format!("invalid hex: {}", e)))?;
-    let private_key = PrivateKey::decode(bytes)
-        .map_err(|e| JsValue::from_str(&format!("invalid private key: {}", e)))?;
+    let decoded = PrivateKey::decode(Copying(bytes.as_slice()));
+    zeroize_bytes(&mut bytes);
+    let private_key =
+        decoded.map_err(|e| JsValue::from_str(&format!("invalid private key: {}", e)))?;
     let public_key = private_key.public_key();
     let address = Address::external(&public_key);
 
@@ -198,8 +235,11 @@ fn encode_signed(transaction: Transaction) -> SignedTransaction {
 }
 
 fn parse_private_key(private_key_hex: &str) -> Result<PrivateKey, String> {
-    let private_bytes = hex::decode(private_key_hex).map_err(|e| format!("invalid private key hex: {e}"))?;
-    PrivateKey::decode(private_bytes).map_err(|e| format!("invalid private key: {e}"))
+    let mut private_bytes =
+        hex::decode(private_key_hex).map_err(|e| format!("invalid private key hex: {e}"))?;
+    let decoded = PrivateKey::decode(Copying(private_bytes.as_slice()));
+    zeroize_bytes(&mut private_bytes);
+    decoded.map_err(|e| format!("invalid private key: {e}"))
 }
 
 fn parse_address(value: &str, label: &str) -> Result<nunchi_coins::Address, String> {
@@ -209,14 +249,19 @@ fn parse_address(value: &str, label: &str) -> Result<nunchi_coins::Address, Stri
 fn parse_coin(coin_hex: &str) -> Result<CoinId, String> {
     let coin_bytes = hex::decode(coin_hex).map_err(|e| format!("invalid coin hex: {e}"))?;
     if coin_bytes.len() != 32 {
-        return Err(format!("CoinId must be exactly 32 bytes, got {}", coin_bytes.len()));
+        return Err(format!(
+            "CoinId must be exactly 32 bytes, got {}",
+            coin_bytes.len()
+        ));
     }
     let coin_id: [u8; 32] = coin_bytes.try_into().expect("length checked");
     Ok(CoinId::from(Digest::from(coin_id)))
 }
 
 fn parse_amount(amount_str: &str) -> Result<u128, String> {
-    amount_str.parse().map_err(|e| format!("invalid amount: {e}"))
+    amount_str
+        .parse()
+        .map_err(|e| format!("invalid amount: {e}"))
 }
 
 fn parse_spec(
@@ -248,9 +293,7 @@ fn parse_signers(signer_pub_keys: &str) -> Result<Vec<PublicKey>, String> {
         .filter(|value| !value.is_empty())
     {
         let bytes = hex::decode(key).map_err(|e| format!("invalid signer public key hex: {e}"))?;
-        keys.push(
-            PublicKey::decode(bytes).map_err(|e| format!("invalid signer public key: {e}"))?,
-        );
+        keys.push(PublicKey::decode(bytes).map_err(|e| format!("invalid signer public key: {e}"))?);
     }
     Ok(keys)
 }
@@ -353,7 +396,12 @@ pub fn sign_transfer(
     to_js(encode_signed(Transaction::sign(
         &private_key,
         nonce,
-        CoinOperation::Transfer { coin, from, to, amount },
+        CoinOperation::Transfer {
+            coin,
+            from,
+            to,
+            amount,
+        },
     )))
 }
 
@@ -368,7 +416,8 @@ pub fn sign_create_token(
     max_supply: &str,
 ) -> Result<JsValue, JsValue> {
     let private_key = parse_private_key(private_key_hex).map_err(|e| JsValue::from_str(&e))?;
-    let spec = parse_spec(symbol, name, decimals, initial_supply, max_supply).map_err(|e| JsValue::from_str(&e))?;
+    let spec = parse_spec(symbol, name, decimals, initial_supply, max_supply)
+        .map_err(|e| JsValue::from_str(&e))?;
     to_js(encode_signed(Transaction::sign(
         &private_key,
         nonce,
@@ -454,7 +503,9 @@ pub fn derive_coin_id(
     max_supply: &str,
 ) -> Result<String, JsValue> {
     let issuer = parse_address(issuer, "issuer").map_err(|e| JsValue::from_str(&e))?;
-    let spec = parse_spec(symbol, name, decimals, initial_supply, max_supply).map_err(|e| JsValue::from_str(&e))?;
-    Ok(hex::encode(TokenFactory::derive_coin_id(&issuer, nonce, &spec).encode()))
+    let spec = parse_spec(symbol, name, decimals, initial_supply, max_supply)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(hex::encode(
+        TokenFactory::derive_coin_id(&issuer, nonce, &spec).encode(),
+    ))
 }
-

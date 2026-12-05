@@ -103,7 +103,10 @@ function chromeHost(): WalletHost {
     },
     wasm: () => {
       if (!wasmPromise) {
-        wasmPromise = initWasm();
+        wasmPromise = initWasm().catch((error) => {
+          wasmPromise = null;
+          throw error;
+        });
       }
       return wasmPromise;
     },
@@ -129,6 +132,8 @@ chrome.runtime.onMessage.addListener((message: Message, sender, sendResponse) =>
   wallet
     .handleMessage(message, sender)
     .then((response) => sendResponse(response))
-    .catch((error) => sendResponse({ success: false, error: error.message }));
+    .catch((error) =>
+      sendResponse({ success: false, error: error instanceof Error ? error.message : String(error) })
+    );
   return true;
 });

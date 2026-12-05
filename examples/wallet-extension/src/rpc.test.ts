@@ -44,4 +44,16 @@ describe("parseRpcResponse", () => {
     );
     expect(parsed.error?.message).toBe("nonce mismatch: expected 9007199254740993, got 7");
   });
+
+  it("does not corrupt high-precision decimal or scientific floats", () => {
+    const parsed = parseRpcResponse(
+      '{"result":{"ratio":0.1234567890123456,"bigFloat":1234567890123456.5,"sci":10000000000000000e-2,"arr":[9007199254740993,9007199254740994]}}'
+    );
+    expect(parsed.result).toEqual({
+      ratio: 0.1234567890123456,
+      bigFloat: 1234567890123456.5,
+      sci: 1e14,
+      arr: ["9007199254740993", "9007199254740994"],
+    });
+  });
 });
