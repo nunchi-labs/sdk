@@ -1152,3 +1152,184 @@ fn finalized_dealer_log_persists_across_restart_and_rejects_late_acks() {
         );
     });
 }
+
+#[test_traced]
+fn closed_storage_handles_return_storage_closed() {
+    let executor = deterministic::Runner::default();
+    executor.start(|mut context| async move {
+        let signers = create_test_signers(4);
+        let round_info = create_round_info(&signers);
+        let dealer_signer = signers[0].clone();
+        let player_signer = signers[1].clone();
+        let epoch = Epoch::zero();
+        let seed = Summary::random(&mut context);
+        let (dealer_pk, pub_msg, priv_msg) = test_dealing(&signers);
+        let marker = Reconciliation {
+            format_version: crate::STATE_FORMAT_VERSION,
+            checkpoint_digest: Digest([9; 32]),
+            target_epoch: Epoch::new(3),
+            phase: ReconciliationPhase::Importing,
+        };
+
+        let mut storage = init_storage(
+            context.child("reconciliation"),
+            "closed_reconciliation",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            dealer_signer.public_key(),
+        )
+        .await;
+        storage.close_reconciliation();
+        assert!(matches!(
+            storage.set_reconciliation(marker).await,
+            Err(StorageError::StorageClosed)
+        ));
+
+        let mut storage = init_storage(
+            context.child("states"),
+            "closed_states",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            dealer_signer.public_key(),
+        )
+        .await;
+        storage.close_states();
+        assert!(matches!(
+            storage
+                .set_epoch(epoch, epoch_state(&mut context, 0, None))
+                .await,
+            Err(StorageError::StorageClosed)
+        ));
+
+        let mut storage = init_storage(
+            context.child("prune_msgs"),
+            "closed_prune_msgs",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            dealer_signer.public_key(),
+        )
+        .await;
+        storage.close_msgs();
+        assert!(matches!(
+            storage.prune(Epoch::new(1)).await,
+            Err(StorageError::StorageClosed)
+        ));
+
+        let mut storage = init_storage(
+            context.child("prune_states"),
+            "closed_prune_states",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            dealer_signer.public_key(),
+        )
+        .await;
+        storage.close_states();
+        assert!(matches!(
+            storage.prune(Epoch::new(1)).await,
+            Err(StorageError::StorageClosed)
+        ));
+
+        let mut storage = init_storage(
+            context.child("finalize"),
+            "closed_finalize",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            dealer_signer.public_key(),
+        )
+        .await;
+        let mut dealer = storage
+            .create_dealer::<_, N3f1>(
+                epoch,
+                dealer_signer.clone(),
+                round_info.clone(),
+                None,
+                seed,
+            )
+            .expect("dealer should be created");
+        storage.close_msgs();
+        assert!(matches!(
+            dealer.finalize::<_, N3f1>(&mut storage, epoch).await,
+            Err(StorageError::StorageClosed)
+        ));
+        assert!(
+            dealer.finalized().is_none(),
+            "a log that failed to persist must not be cached"
+        );
+
+        let mut storage = init_storage(
+            context.child("player"),
+            "closed_player",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            player_signer.public_key(),
+        )
+        .await;
+        let mut player = storage
+            .create_player::<ed25519::PrivateKey, N3f1>(epoch, player_signer, round_info)
+            .expect("player should be created");
+        storage.close_msgs();
+        assert!(
+            player
+                .handle::<_, N3f1>(
+                    &mut storage,
+                    epoch,
+                    dealer_pk.clone(),
+                    pub_msg.clone(),
+                    priv_msg.clone(),
+                )
+                .await
+                .is_none(),
+            "a dealing that fails to persist must not be acknowledged"
+        );
+        assert!(
+            storage.dealings(epoch).is_empty(),
+            "failed dealing persistence must leave the journal unchanged"
+        );
+        assert!(matches!(
+            storage
+                .append_dealing(epoch, dealer_pk, pub_msg, priv_msg)
+                .await,
+            Err(StorageError::StorageClosed)
+        ));
+    });
+}
+
+#[test_traced]
+fn truncated_finalized_dealer_record_fails_recovery() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let signers = create_test_signers(4);
+        let public_key = signers[0].public_key();
+        let partition = "truncated_finalized_log";
+        let epoch = Epoch::zero();
+
+        let mut storage = init_storage(
+            context.child("storage"),
+            partition,
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            public_key.clone(),
+        )
+        .await;
+        storage
+            .append_plaintext_event(epoch, &[3])
+            .await
+            .expect("truncated finalized-log record should seal");
+        drop(storage);
+
+        let result = Storage::<_, MinPk, ed25519::PublicKey>::init(
+            context.child("recovered"),
+            partition,
+            StorageProtector::new(TEST_STORAGE_KEY),
+            TEST_NAMESPACE.to_vec(),
+            public_key,
+            NZU32!(10),
+            crate::MAX_SUPPORTED_MODE,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(StorageError::Decode(_))),
+            "a truncated finalized dealer log should fail closed on recovery"
+        );
+    });
+}

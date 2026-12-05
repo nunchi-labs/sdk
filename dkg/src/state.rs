@@ -761,6 +761,37 @@ where
         Ok(())
     }
 
+    /// Drops the journal handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_msgs(&mut self) {
+        self.msgs = None;
+    }
+
+    /// Drops the epoch metadata handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_states(&mut self) {
+        self.states = None;
+    }
+
+    /// Drops the reconciliation handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_reconciliation(&mut self) {
+        self.reconciliation = None;
+    }
+
+    /// Seals and journals caller-supplied event bytes.
+    ///
+    /// Recovery tests use this to persist a record that decrypts but does not decode.
+    #[cfg(test)]
+    pub(crate) async fn append_plaintext_event(
+        &mut self,
+        epoch: EpochNum,
+        plaintext: &[u8],
+    ) -> Result<(), Error> {
+        let record = self.seal_record(RECORD_KIND_EVENT, epoch, plaintext)?;
+        self.persist_event(epoch.get(), &record).await
+    }
+
     /// Create a Dealer for the given epoch, replaying any stored acks.
     /// Returns None if we've already submitted a log this epoch.
     pub fn create_dealer<C: Signer<PublicKey = P>, M: Faults>(
