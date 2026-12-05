@@ -66,7 +66,7 @@ digest_id_codec!(OrderId);
 digest_id_codec!(FillId);
 
 /// Side of the book an order rests on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Side {
     Bid,
     Ask,

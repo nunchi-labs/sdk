@@ -118,8 +118,27 @@ impl ConsensusExtension for ClobExtension {
     {
         let ledger = ClobLedger::new(state);
         if let Ok(accounts) = ledger.db.nonce_accounts().await {
-            if let Err(error) = self.mailbox.sync_nonce_index(accounts).await {
+            if let Err(error) = self.mailbox.sync_nonce_index(accounts.clone()).await {
                 warn!(?error, "failed to sync the clob nonce index");
+            }
+            if payload.is_empty() {
+                // Normal mempool transactions such as `CreateMarket` still mutate
+                // markets and creator nonces even when the match batch is empty.
+                if let Ok(markets) = ledger.markets().await {
+                    for market in markets {
+                        if let Ok(sequence) = ledger.market_sequence(&market.id).await {
+                            self.mailbox.upsert_market_state(market, sequence);
+                        }
+                    }
+                }
+                for account in accounts {
+                    if let Ok(nonce) = ledger.nonce(&account).await {
+                        if nonce > 0 {
+                            let _ = self.mailbox.sync_nonce(account, nonce).await;
+                        }
+                    }
+                }
+                return;
             }
         }
         if payload.is_empty() {
@@ -252,8 +271,10 @@ where
             continue;
         }
         let nonce = ledger.nonce(account).await?;
-        listed.insert(account.clone());
-        snapshot.nonces.push((account.clone(), nonce));
+        if nonce > 0 {
+            listed.insert(account.clone());
+            snapshot.nonces.push((account.clone(), nonce));
+        }
     }
     Ok(snapshot)
 }

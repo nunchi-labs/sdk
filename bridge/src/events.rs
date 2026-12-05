@@ -76,10 +76,11 @@ pub fn transfer_locked_event(value: TransferLocked) -> Event {
     )
 }
 
-/// Certified foreign state root, keyed by the finalization view.
+/// Certified foreign state root, keyed by the finalization `(epoch, view)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForeignRootAnchored {
     pub source_chain_id: ChainId,
+    pub epoch: u64,
     pub view: u64,
     pub state_root: Digest,
 }
@@ -87,6 +88,7 @@ pub struct ForeignRootAnchored {
 impl Write for ForeignRootAnchored {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         self.source_chain_id.write(buf);
+        self.epoch.write(buf);
         self.view.write(buf);
         self.state_root.write(buf);
     }
@@ -98,6 +100,7 @@ impl Read for ForeignRootAnchored {
     fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &Self::Cfg) -> Result<Self, Error> {
         Ok(Self {
             source_chain_id: ChainId::read(buf)?,
+            epoch: u64::read(buf)?,
             view: u64::read(buf)?,
             state_root: Digest::read(buf)?,
         })
@@ -106,7 +109,10 @@ impl Read for ForeignRootAnchored {
 
 impl EncodeSize for ForeignRootAnchored {
     fn encode_size(&self) -> usize {
-        self.source_chain_id.encode_size() + self.view.encode_size() + self.state_root.encode_size()
+        self.source_chain_id.encode_size()
+            + self.epoch.encode_size()
+            + self.view.encode_size()
+            + self.state_root.encode_size()
     }
 }
 
@@ -123,6 +129,7 @@ pub fn foreign_root_anchored_event(value: ForeignRootAnchored) -> Event {
 pub struct TransferClaimed {
     pub record_id: TransferRecordId,
     pub source_chain_id: ChainId,
+    pub source_epoch: u64,
     pub source_view: u64,
     pub source_asset: AssetId,
     pub recipient: Address,
@@ -133,6 +140,7 @@ impl Write for TransferClaimed {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         self.record_id.write(buf);
         self.source_chain_id.write(buf);
+        self.source_epoch.write(buf);
         self.source_view.write(buf);
         self.source_asset.write(buf);
         self.recipient.write(buf);
@@ -147,6 +155,7 @@ impl Read for TransferClaimed {
         Ok(Self {
             record_id: TransferRecordId::read(buf)?,
             source_chain_id: ChainId::read(buf)?,
+            source_epoch: u64::read(buf)?,
             source_view: u64::read(buf)?,
             source_asset: AssetId::read(buf)?,
             recipient: Address::read(buf)?,
@@ -159,6 +168,7 @@ impl EncodeSize for TransferClaimed {
     fn encode_size(&self) -> usize {
         self.record_id.encode_size()
             + self.source_chain_id.encode_size()
+            + self.source_epoch.encode_size()
             + self.source_view.encode_size()
             + self.source_asset.encode_size()
             + self.recipient.encode_size()

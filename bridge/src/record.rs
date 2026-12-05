@@ -17,6 +17,7 @@ use commonware_codec::Buf;
 use commonware_codec::{
     DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
 };
+use commonware_consensus::types::Round;
 use commonware_cryptography::{sha256::Digest, Hasher, Sha256};
 use nunchi_common::{
     state_db::{Namespace, StateError, StateStore},
@@ -46,10 +47,10 @@ enum Table {
     Nonce = 2,
     /// Singleton module configuration (this chain's [`ChainId`] and the one foreign chain).
     Config = 3,
-    /// Attested foreign state roots, keyed by `(source_chain_id, view)`.
+    /// Attested foreign state roots, keyed by `(source_chain_id, epoch, view)`.
     ForeignRoot = 4,
-    /// Latest anchored view per source chain, enforcing monotonic anchoring.
-    ForeignLatestView = 5,
+    /// Latest anchored `(epoch, view)` round per source chain, enforcing monotonic anchoring.
+    ForeignLatestRound = 5,
 }
 
 impl From<Table> for u8 {
@@ -336,34 +337,81 @@ impl FixedSize for ForeignRoot {
     const SIZE: usize = Digest::SIZE;
 }
 
-/// Authenticated-state key for the attested root of `source_chain_id` at `view`.
-pub fn foreign_root_key(source_chain_id: &ChainId, view: u64) -> Digest {
+/// Lexicographically ordered `(epoch, view)` coordinate of a foreign finalization.
+///
+/// Simplex resets views when entering a new DKG epoch, so bridge root anchoring
+/// and monotonicity must track both epoch and view.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ForeignRound {
+    pub epoch: u64,
+    pub view: u64,
+}
+
+impl ForeignRound {
+    pub const fn new(epoch: u64, view: u64) -> Self {
+        Self { epoch, view }
+    }
+}
+
+impl From<Round> for ForeignRound {
+    fn from(round: Round) -> Self {
+        Self {
+            epoch: round.epoch().get(),
+            view: round.view().get(),
+        }
+    }
+}
+
+impl Write for ForeignRound {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.epoch.write(buf);
+        self.view.write(buf);
+    }
+}
+
+impl Read for ForeignRound {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
+        Ok(Self {
+            epoch: u64::read(buf)?,
+            view: u64::read(buf)?,
+        })
+    }
+}
+
+impl FixedSize for ForeignRound {
+    const SIZE: usize = u64::SIZE + u64::SIZE;
+}
+
+/// Authenticated-state key for the attested root of `source_chain_id` at `round`.
+pub fn foreign_root_key(source_chain_id: &ChainId, round: ForeignRound) -> Digest {
     let mut logical = source_chain_id.encode().as_ref().to_vec();
-    logical.extend_from_slice(view.encode().as_ref());
+    logical.extend_from_slice(round.encode().as_ref());
     NS.key(Table::ForeignRoot, &logical)
 }
 
-/// Stage the attested foreign `root` for `source_chain_id` at `view`. Roots are kept per view (not
-/// latest-only) so an in-flight claim built against an earlier root still verifies.
+/// Stage the attested foreign `root` for `source_chain_id` at `round`. Roots are kept per round
+/// (not latest-only) so an in-flight claim built against an earlier root still verifies.
 pub fn put_foreign_root<S: StateStore>(
     store: &mut S,
     source_chain_id: &ChainId,
-    view: u64,
+    round: ForeignRound,
     root: &ForeignRoot,
 ) {
     store.set(
-        foreign_root_key(source_chain_id, view),
+        foreign_root_key(source_chain_id, round),
         root.encode().as_ref().to_vec(),
     );
 }
 
-/// Read the attested foreign root for `source_chain_id` at `view`, if anchored.
+/// Read the attested foreign root for `source_chain_id` at `round`, if anchored.
 pub async fn foreign_root<S: StateStore>(
     store: &S,
     source_chain_id: &ChainId,
-    view: u64,
+    round: ForeignRound,
 ) -> Result<Option<ForeignRoot>, StateError> {
-    match store.get(&foreign_root_key(source_chain_id, view)).await? {
+    match store.get(&foreign_root_key(source_chain_id, round)).await? {
         Some(bytes) => ForeignRoot::decode(bytes)
             .map(Some)
             .map_err(|err| StateError::Backend(err.to_string())),
@@ -371,34 +419,34 @@ pub async fn foreign_root<S: StateStore>(
     }
 }
 
-/// Authenticated-state key for the latest anchored view of `source_chain_id`.
-fn latest_foreign_view_key(source_chain_id: &ChainId) -> Digest {
-    NS.key(Table::ForeignLatestView, source_chain_id.encode().as_ref())
+/// Authenticated-state key for the latest anchored round of `source_chain_id`.
+fn latest_foreign_round_key(source_chain_id: &ChainId) -> Digest {
+    NS.key(Table::ForeignLatestRound, source_chain_id.encode().as_ref())
 }
 
-/// The latest anchored view for `source_chain_id`, if any root has been anchored. Monotonicity is
-/// tracked per source chain so different source chains never block one another.
-pub async fn latest_foreign_view<S: StateStore>(
+/// The latest anchored `(epoch, view)` round for `source_chain_id`, if any root has been anchored.
+/// Monotonicity is tracked per source chain so different source chains never block one another.
+pub async fn latest_foreign_round<S: StateStore>(
     store: &S,
     source_chain_id: &ChainId,
-) -> Result<Option<u64>, StateError> {
-    match store.get(&latest_foreign_view_key(source_chain_id)).await? {
-        Some(bytes) => {
-            u64::decode(bytes).map(Some).map_err(|err| StateError::Backend(err.to_string()))
-        }
+) -> Result<Option<ForeignRound>, StateError> {
+    match store.get(&latest_foreign_round_key(source_chain_id)).await? {
+        Some(bytes) => ForeignRound::decode(bytes)
+            .map(Some)
+            .map_err(|err| StateError::Backend(err.to_string())),
         None => Ok(None),
     }
 }
 
-/// Stage the latest certified view for `source_chain_id`.
-pub fn set_latest_foreign_view<S: StateStore>(
+/// Stage the latest certified `(epoch, view)` round for `source_chain_id`.
+pub fn set_latest_foreign_round<S: StateStore>(
     store: &mut S,
     source_chain_id: &ChainId,
-    view: u64,
+    round: ForeignRound,
 ) {
     store.set(
-        latest_foreign_view_key(source_chain_id),
-        view.encode().as_ref().to_vec(),
+        latest_foreign_round_key(source_chain_id),
+        round.encode().as_ref().to_vec(),
     );
 }
 
@@ -440,26 +488,26 @@ pub enum CertifiedRootStatus {
     Conflict,
 }
 
-/// Record `state_root` as the certified root of the configured foreign chain at `view`.
+/// Record `state_root` as the certified root of the configured foreign chain at `round`.
 ///
 /// Callers pass the proposal payload of a finalization certificate that has already verified
 /// against the configured foreign consensus scheme. The destination consensus extension does that
-/// check before calling this. Roots advance strictly by view. The same view and root may be
-/// applied again. A different root at that view, or an older view, is rejected.
+/// check before calling this. Roots advance strictly by `(epoch, view)`. The same round and root
+/// may be applied again. A different root at that round, or an older round, is rejected.
 pub async fn store_certified_root<S: StateStore>(
     store: &mut S,
-    view: u64,
+    round: ForeignRound,
     state_root: Digest,
 ) -> Result<CertifiedRootStatus, StateError> {
     let Some(source_chain_id) = foreign_chain_id(store).await? else {
         return Ok(CertifiedRootStatus::Unconfigured);
     };
-    if let Some(latest) = latest_foreign_view(store, &source_chain_id).await? {
-        if view < latest {
+    if let Some(latest) = latest_foreign_round(store, &source_chain_id).await? {
+        if round < latest {
             return Ok(CertifiedRootStatus::Stale);
         }
-        if view == latest {
-            let current = foreign_root(store, &source_chain_id, view).await?;
+        if round == latest {
+            let current = foreign_root(store, &source_chain_id, round).await?;
             return Ok(match current {
                 Some(root) if root.state_root == state_root => CertifiedRootStatus::Unchanged,
                 _ => CertifiedRootStatus::Conflict,
@@ -469,9 +517,9 @@ pub async fn store_certified_root<S: StateStore>(
     put_foreign_root(
         store,
         &source_chain_id,
-        view,
+        round,
         &ForeignRoot { state_root },
     );
-    set_latest_foreign_view(store, &source_chain_id, view);
+    set_latest_foreign_round(store, &source_chain_id, round);
     Ok(CertifiedRootStatus::Stored)
 }

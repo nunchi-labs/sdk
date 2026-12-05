@@ -1018,7 +1018,7 @@ fn actor_keeps_non_crossing_gtc_until_later_crossing_order() {
             TimeInForce::ImmediateOrCancel,
         );
         mailbox.submit_order(bid.clone()).await.unwrap();
-        let batch = mailbox.propose().await;
+        let batch = mailbox.propose_with_context(context(2)).await;
         assert_eq!(batch.orders, vec![ask.clone(), bid.clone()]);
         assert_eq!(batch.fills.len(), 1);
 
@@ -1152,9 +1152,9 @@ fn actor_uses_committed_resting_order_and_current_sequence_for_later_batch() {
         );
         mailbox.submit_order(ask.clone()).await.unwrap();
         mailbox.submit_order(first_bid.clone()).await.unwrap();
-        let first_batch = mailbox.propose().await;
+        let first_batch = mailbox.propose_with_context(context(2)).await;
         assert_eq!(
-            mailbox.propose().await,
+            mailbox.propose_with_context(context(2)).await,
             first_batch,
             "proposal generation should not mutate actor state before acceptance"
         );
@@ -1180,7 +1180,7 @@ fn actor_uses_committed_resting_order_and_current_sequence_for_later_batch() {
             TimeInForce::ImmediateOrCancel,
         );
         mailbox.submit_order(second_bid.clone()).await.unwrap();
-        let second_batch = mailbox.propose().await;
+        let second_batch = mailbox.propose_with_context(context(3)).await;
         assert_eq!(second_batch.orders, vec![second_bid.clone()]);
         assert_eq!(second_batch.fills.len(), 1);
 
@@ -2135,7 +2135,7 @@ fn restored_actor_proposes_against_committed_resting_liquidity() {
             TimeInForce::ImmediateOrCancel,
         );
         mailbox.submit_order(next.clone()).await.unwrap();
-        let proposed = mailbox.propose().await;
+        let proposed = mailbox.propose_with_context(context(3)).await;
         assert_eq!(proposed.orders, vec![next]);
         assert_eq!(proposed.fills.len(), 1);
         ledger
@@ -2335,7 +2335,7 @@ fn full_nonce_index_rejects_accounts_it_cannot_recover() {
             TimeInForce::ImmediateOrCancel,
         );
         mailbox.submit_order(next.clone()).await.unwrap();
-        let proposed = mailbox.propose().await;
+        let proposed = mailbox.propose_with_context(context(3)).await;
         assert_eq!(proposed.orders, vec![next]);
         ledger
             .apply_match_batch(&proposed, context(3))
@@ -2918,4 +2918,189 @@ fn match_batch_rejects_nested_batch_before_reading_its_body() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn select_bounded_orders_matches_crossing_pair_behind_non_crossing_spam() {
+    let mut orders = Vec::new();
+    // Fill max_orders - 1 slots with non-crossing bids from distinct accounts.
+    for seed in 10..15u64 {
+        let spammer = PrivateKey::from_seed(seed);
+        orders.push(place_tx(
+            &spammer,
+            0,
+            Side::Bid,
+            10,
+            2,
+            TimeInForce::GoodTilCancelled,
+        ));
+    }
+    // Honest crossing pair arrives after the non-crossing prefix.
+    let honest_maker = PrivateKey::from_seed(50);
+    let honest_taker = PrivateKey::from_seed(51);
+    let ask = place_tx(
+        &honest_maker,
+        0,
+        Side::Ask,
+        100,
+        2,
+        TimeInForce::GoodTilCancelled,
+    );
+    let bid = place_tx(
+        &honest_taker,
+        0,
+        Side::Bid,
+        100,
+        2,
+        TimeInForce::ImmediateOrCancel,
+    );
+    orders.push(ask.clone());
+    orders.push(bid.clone());
+
+    let markets = test_markets();
+    let mut sequences = BTreeMap::new();
+    sequences.insert(market(), 0);
+    let mut counter =
+        crate::actor::ProposalFillCount::new(&[], &markets, sequences, context(1)).unwrap();
+
+    let selected = crate::actor::select_bounded_orders(&orders, |batch| counter.fill_count(batch), 4, 4);
+    assert!(selected.len() <= 4);
+    assert!(selected.contains(&ask));
+    assert!(selected.contains(&bid));
+    assert_eq!(counter.fill_count(&selected).unwrap(), 1);
+}
+
+#[test]
+fn apply_match_batch_rejects_tampered_fill_timestamp_or_height() {
+    deterministic::Runner::default().start(|_| async move {
+        let mut ledger = ClobLedger::new(MemoryStore::default());
+        let creator = PrivateKey::from_seed(1);
+        ledger
+            .apply_transaction(&create_market_tx(&creator, 0), context(1))
+            .await
+            .unwrap();
+        let seller = PrivateKey::from_seed(2);
+        let buyer = PrivateKey::from_seed(3);
+        let ask = place_tx(&seller, 0, Side::Ask, 100, 2, TimeInForce::GoodTilCancelled);
+        let bid = place_tx(
+            &buyer,
+            0,
+            Side::Bid,
+            100,
+            2,
+            TimeInForce::ImmediateOrCancel,
+        );
+        let replay = MatchEngine::replay(
+            &[ask.clone(), bid.clone()],
+            &test_markets(),
+            BTreeMap::from([(market(), 0)]),
+            context(5),
+        )
+        .unwrap();
+
+        let mut tampered_height = MatchBatch {
+            orders: vec![ask.clone(), bid.clone()],
+            fills: replay.fills.clone(),
+        };
+        tampered_height.fills[0].written_at_height = 999;
+        assert_eq!(
+            ledger.apply_match_batch(&tampered_height, context(5)).await,
+            Err(ClobError::MatchBatchMismatch)
+        );
+
+        let mut tampered_ms = MatchBatch {
+            orders: vec![ask, bid],
+            fills: replay.fills,
+        };
+        tampered_ms.fills[0].written_at_ms = 999_999;
+        assert_eq!(
+            ledger.apply_match_batch(&tampered_ms, context(5)).await,
+            Err(ClobError::MatchBatchMismatch)
+        );
+    });
+}
+
+#[test]
+fn pending_order_per_account_cap_is_enforced_and_zero_nonces_do_not_poison_hydration() {
+    deterministic::Runner::default().start(|runtime| async move {
+        let mut state = MemoryStore::default();
+        let mut ledger = ClobLedger::new(&mut state);
+        let creator = PrivateKey::from_seed(1);
+        ledger
+            .apply_transaction(&create_market_tx(&creator, 0), context(1))
+            .await
+            .unwrap();
+
+        let (actor, mailbox) = ClobActor::new(ClobConfig::default());
+        let _handle = actor.start(runtime.child("clob"));
+        let mut extension = ClobExtension::new(mailbox.clone());
+
+        // Empty-batch commit_payload must sync newly created markets and creator nonce.
+        extension
+            .commit_payload(&mut state, context(1), &MatchBatch::default())
+            .await;
+
+        let trader = PrivateKey::from_seed(2);
+        for nonce in 0..crate::actor::MAX_PENDING_ORDERS_PER_ACCOUNT as u64 {
+            mailbox
+                .submit_order(place_tx(
+                    &trader,
+                    nonce,
+                    Side::Bid,
+                    100,
+                    2,
+                    TimeInForce::GoodTilCancelled,
+                ))
+                .await
+                .unwrap();
+        }
+        // Next order from the same account hits the per-account pending cap.
+        let err = mailbox
+            .submit_order(place_tx(
+                &trader,
+                crate::actor::MAX_PENDING_ORDERS_PER_ACCOUNT as u64,
+                Side::Bid,
+                100,
+                2,
+                TimeInForce::GoodTilCancelled,
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClobError::InvalidOrder(_)));
+
+        // Hydrating while `trader` has uncommitted nonce-0 orders must not poison nonce accounting.
+        extension.prepare(&mut state).await;
+        let fresh_account = PrivateKey::from_seed(3);
+        mailbox
+            .submit_order(place_tx(
+                &fresh_account,
+                0,
+                Side::Ask,
+                100,
+                2,
+                TimeInForce::ImmediateOrCancel,
+            ))
+            .await
+            .unwrap();
+        let batch = extension.propose(context(2)).await;
+        assert!(!batch.fills.is_empty());
+    });
+}
+
+#[test]
+fn apply_transaction_checks_nonce_overflow_before_creating_market() {
+    deterministic::Runner::default().start(|_| async move {
+        let mut store = MemoryStore::default();
+        let creator = PrivateKey::from_seed(1);
+        let creator_addr = Address::external(&creator.public_key());
+        store.set_nonce(&creator_addr, u64::MAX);
+        let mut ledger = ClobLedger::new(store);
+
+        let err = ledger
+            .apply_transaction(&create_market_tx(&creator, u64::MAX), context(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClobError::NonceOverflow);
+        assert!(ledger.market(&market()).await.unwrap().is_none());
+    });
 }

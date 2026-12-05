@@ -11,7 +11,7 @@ use crate::events::{transfer_claimed_event, transfer_locked_event, TransferClaim
 use crate::record::{
     bridge_nonce, foreign_chain_id, foreign_root, is_consumed, local_chain_id, mark_consumed,
     put_transfer_record, set_bridge_nonce, transfer_record_key, AssetId, BridgeTransferRecord,
-    TransferRecordId,
+    ForeignRound, TransferRecordId,
 };
 use crate::transaction::{BridgeOperation, Transaction};
 use commonware_codec::Encode;
@@ -112,13 +112,13 @@ impl<S: StateStore> BridgeLedger<S> {
     where
         Events: EventSink + Send,
     {
-        tx.verify()?;
         // Bridge locks currently accept only external accounts. Multisig verification binds the
         // account id to the policy that derives it, but this module does not yet spend
         // policy-derived accounts.
         if !matches!(tx.authorization, Authorization::Single { .. }) {
             return Err(BridgeError::UnsupportedAuthorization);
         }
+        tx.verify()?;
 
         let expected = bridge_nonce(&self.store, &tx.account_id).await?;
         if tx.payload.nonce != expected {
@@ -172,6 +172,7 @@ impl<S: StateStore> BridgeLedger<S> {
 
             BridgeOperation::Claim {
                 source_chain_id,
+                source_epoch,
                 source_view,
                 record,
                 proof,
@@ -193,25 +194,27 @@ impl<S: StateStore> BridgeLedger<S> {
                 if *source_chain_id != foreign {
                     return Err(BridgeError::UnexpectedForeignChain);
                 }
-                // The root for this view was stored from a verified foreign finalization.
-                let anchored = foreign_root(&self.store, source_chain_id, *source_view)
+                // The root for this round was stored from a verified foreign finalization.
+                let source_round = ForeignRound::new(*source_epoch, *source_view);
+                let anchored = foreign_root(&self.store, source_chain_id, source_round)
                     .await?
                     .ok_or(BridgeError::MissingAnchor)?;
-                // The proof must authenticate this exact (content-addressed) record under the root.
+                // Check replay before expensive state-proof verification.
                 let record_id = record.record_id();
+                if is_consumed(&self.store, source_chain_id, &record_id).await? {
+                    return Err(BridgeError::AlreadyClaimed);
+                }
+                // The proof must authenticate this exact (content-addressed) record under the root.
                 let key = transfer_record_key(&record_id);
                 if !verify_state_update(proof, &anchored.state_root, &key, record.encode().as_ref())
                 {
                     return Err(BridgeError::InvalidProof);
                 }
-                // Exactly-once: a record consumed under its source chain can never be claimed again.
-                if is_consumed(&self.store, source_chain_id, &record_id).await? {
-                    return Err(BridgeError::AlreadyClaimed);
-                }
                 mark_consumed(&mut self.store, source_chain_id, &record_id);
                 events.emit(transfer_claimed_event(TransferClaimed {
                     record_id,
                     source_chain_id: *source_chain_id,
+                    source_epoch: *source_epoch,
                     source_view: *source_view,
                     source_asset: record.source_asset,
                     recipient: record.recipient.clone(),

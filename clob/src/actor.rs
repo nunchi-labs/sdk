@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     db::MAX_NONCE_ACCOUNTS,
     engine::{validate_order, MatchCursor},
+    transaction::{read_bounded_order, MAX_SIGNED_ORDER_ENCODE_SIZE},
     ClobActorSnapshot, ClobError, ClobOperation, MatchBatch, MatchEngine, Market, MarketId, Order,
     OrderId, Transaction, MAX_MATCH_BATCH_FILLS, MAX_MATCH_BATCH_ORDERS,
 };
-use commonware_codec::{Encode, Read};
+use bytes::Buf;
+use commonware_codec::Encode;
 use commonware_cryptography::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Handle, Spawner};
@@ -15,6 +17,12 @@ use futures::{
     FutureExt, SinkExt, StreamExt,
 };
 use nunchi_common::{Address, RuntimeContext};
+use tracing::{debug, warn};
+
+/// Maximum total pending signed order intents retained by one CLOB actor.
+pub const MAX_PENDING_ORDERS: usize = MAX_MATCH_BATCH_ORDERS * 2;
+/// Maximum pending signed order intents retained per account by one CLOB actor.
+pub const MAX_PENDING_ORDERS_PER_ACCOUNT: usize = 64;
 
 /// Committed book the matcher must replay against.
 ///
@@ -28,7 +36,6 @@ pub struct BookSnapshot {
     /// Accounts stored in the ledger nonce index, including zero-nonce placeholders.
     pub nonce_accounts: Vec<Address>,
 }
-use tracing::{debug, warn};
 
 /// Runtime settings for the validator-local CLOB actor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,7 +299,9 @@ impl ClobActor {
         }
         for (account, nonce) in snapshot.nonces {
             self.nonce_index.insert(account.clone());
-            self.nonces.insert(account, nonce);
+            if nonce > 0 {
+                self.nonces.insert(account, nonce);
+            }
         }
     }
 
@@ -439,11 +448,21 @@ impl ClobActor {
     where
         P: PublicKey,
     {
-        match Transaction::read_cfg(&mut bytes, &()) {
-            Ok(tx) => match self.accept_order(tx) {
+        if bytes.len() > MAX_SIGNED_ORDER_ENCODE_SIZE {
+            debug!(
+                ?peer,
+                size = bytes.len(),
+                max = MAX_SIGNED_ORDER_ENCODE_SIZE,
+                "rejected oversized gossiped clob order intent before decode"
+            );
+            return;
+        }
+        match read_bounded_order(&mut bytes) {
+            Ok(tx) if !bytes.has_remaining() => match self.accept_order(tx) {
                 Ok(()) => debug!(?peer, "admitted gossiped clob order intent"),
                 Err(error) => debug!(?peer, ?error, "rejected gossiped clob order intent"),
             },
+            Ok(_) => warn!(?peer, "trailing bytes in gossiped clob order intent"),
             Err(error) => warn!(?peer, ?error, "invalid gossiped clob order intent"),
         }
     }
@@ -508,7 +527,9 @@ impl ClobActor {
         }
         self.nonces.clear();
         for (account, nonce) in snapshot.nonces {
-            self.nonces.insert(account, nonce);
+            if nonce > 0 {
+                self.nonces.insert(account, nonce);
+            }
         }
         self.nonce_index = snapshot.nonce_accounts.into_iter().collect();
         previous
@@ -622,7 +643,9 @@ impl ClobActor {
             }
         }
         for (account, nonce) in nonce_updates {
-            self.nonces.insert(account, nonce);
+            if nonce > 0 {
+                self.nonces.insert(account, nonce);
+            }
         }
         self.drop_stale_pending_orders();
     }
@@ -673,6 +696,19 @@ impl ClobActor {
             .any(|pending| OrderId(pending.digest()) == order_id)
         {
             return Err(ClobError::InvalidOrder("duplicate pending order id"));
+        }
+        if self.pending_orders.len() >= MAX_PENDING_ORDERS {
+            return Err(ClobError::InvalidOrder("pending order buffer is full"));
+        }
+        let account_pending = self
+            .pending_orders
+            .iter()
+            .filter(|pending| pending.account_id == tx.account_id)
+            .count();
+        if account_pending >= MAX_PENDING_ORDERS_PER_ACCOUNT {
+            return Err(ClobError::InvalidOrder(
+                "account pending order limit reached",
+            ));
         }
         if !self.nonce_account_admitted(&tx.account_id) {
             return Err(ClobError::NonceIndexFull);
@@ -777,7 +813,11 @@ impl ClobActor {
     }
 
     fn sync_nonce_state(&mut self, account: Address, nonce: u64) {
-        self.nonces.insert(account, nonce);
+        if nonce > 0 {
+            self.nonces.insert(account, nonce);
+        } else {
+            self.nonces.remove(&account);
+        }
         self.drop_stale_pending_orders();
     }
 
@@ -848,6 +888,7 @@ impl ProposalFillCount {
         for tx in &batch[self.committed_orders.len()..] {
             trial.push(tx)?;
         }
+        trial.check_storage_limits()?;
         let fills = trial.fill_len();
         if batch.len() == self.committed_orders.len() + 1 {
             self.speculative = Some((batch[batch.len() - 1].clone(), trial, fills));
@@ -870,53 +911,76 @@ pub(crate) fn select_bounded_orders(
     if max_orders == 0 || orders.is_empty() {
         return Vec::new();
     }
-    let mut chosen = Vec::new();
-    // Fill count of `chosen`. The trial callback already produced it when that prefix was accepted.
-    let mut chosen_fills = 0;
-    let mut blocked = BTreeSet::new();
-    let mut next_nonce = BTreeMap::new();
-    for (index, tx) in orders.iter().enumerate() {
-        if blocked.contains(&tx.account_id) {
-            continue;
-        }
-        if next_nonce
-            .get(&tx.account_id)
-            .is_some_and(|expected| tx.payload.nonce != *expected)
-        {
-            blocked.insert(tx.account_id.clone());
-            continue;
-        }
-        if chosen.len() == max_orders {
-            blocked.insert(tx.account_id.clone());
-            continue;
-        }
-        let mut trial = chosen.clone();
-        trial.push(tx.clone());
-        let fills = match fill_count(&trial) {
-            Ok(fills) if fills <= max_fills => fills,
-            Ok(_) | Err(_) => {
+    let mut remaining: Vec<Transaction> = orders.to_vec();
+    while !remaining.is_empty() {
+        let mut chosen = Vec::new();
+        // Fill count of `chosen`. The trial callback already produced it when that prefix was accepted.
+        let mut chosen_fills = 0;
+        let mut blocked = BTreeSet::new();
+        let mut next_nonce = BTreeMap::new();
+        let mut deferred = Vec::new();
+        for (index, tx) in remaining.iter().enumerate() {
+            if blocked.contains(&tx.account_id) {
+                continue;
+            }
+            if next_nonce
+                .get(&tx.account_id)
+                .is_some_and(|expected| tx.payload.nonce != *expected)
+            {
                 blocked.insert(tx.account_id.clone());
                 continue;
             }
-        };
-        let later_orders = index + 1 < orders.len();
-        if fills == chosen_fills && chosen.len() + 1 == max_orders && later_orders {
-            blocked.insert(tx.account_id.clone());
-            continue;
-        }
-        chosen = trial;
-        chosen_fills = fills;
-        match tx.payload.nonce.checked_add(1) {
-            Some(next) => {
-                next_nonce.insert(tx.account_id.clone(), next);
+            if chosen.len() == max_orders {
+                if next_nonce.contains_key(&tx.account_id) {
+                    blocked.insert(tx.account_id.clone());
+                } else {
+                    deferred.push(tx.clone());
+                }
+                continue;
             }
-            None => {
-                blocked.insert(tx.account_id.clone());
+            let mut trial = chosen.clone();
+            trial.push(tx.clone());
+            let fills = match fill_count(&trial) {
+                Ok(fills) if fills <= max_fills => fills,
+                Ok(_) | Err(_) => {
+                    blocked.insert(tx.account_id.clone());
+                    continue;
+                }
+            };
+            let later_orders = index + 1 < remaining.len();
+            if fills == chosen_fills
+                && chosen.len() + 1 == max_orders
+                && (later_orders || chosen_fills == 0)
+            {
+                if next_nonce.contains_key(&tx.account_id) {
+                    blocked.insert(tx.account_id.clone());
+                } else {
+                    deferred.push(tx.clone());
+                }
+                continue;
+            }
+            chosen = trial;
+            chosen_fills = fills;
+            match tx.payload.nonce.checked_add(1) {
+                Some(next) => {
+                    next_nonce.insert(tx.account_id.clone(), next);
+                }
+                None => {
+                    blocked.insert(tx.account_id.clone());
+                }
             }
         }
+        if let Ok(fills) = fill_count(&chosen) {
+            if fills > 0 && fills <= max_fills && chosen.len() <= max_orders {
+                return chosen;
+            }
+        }
+        // If non-filling orders filled the batch budget without matching, retry
+        // on the deferred tail so later crossing pairs are not starved.
+        if chosen.is_empty() || deferred.len() >= remaining.len() {
+            break;
+        }
+        remaining = deferred;
     }
-    match fill_count(&chosen) {
-        Ok(fills) if fills > 0 && fills <= max_fills && chosen.len() <= max_orders => chosen,
-        _ => Vec::new(),
-    }
+    Vec::new()
 }

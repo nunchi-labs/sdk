@@ -176,6 +176,7 @@ fn bridge_claim_verifies_proof_and_mints_mapped_asset() {
             0,
             BridgeOperation::Claim {
                 source_chain_id: source_chain(),
+                source_epoch: 0,
                 source_view: 7,
                 record,
                 proof,
@@ -243,6 +244,7 @@ fn bridge_claim_rejects_unmapped_asset_without_minting() {
             0,
             BridgeOperation::Claim {
                 source_chain_id: source_chain(),
+                source_epoch: 0,
                 source_view: 7,
                 record: record.clone(),
                 proof,
@@ -362,6 +364,7 @@ fn bridge_claim_settlement_failure_leaves_no_event_or_consumption() {
             0,
             BridgeOperation::Claim {
                 source_chain_id: source_chain(),
+                source_epoch: 0,
                 source_view: 7,
                 record: record.clone(),
                 proof,

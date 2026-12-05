@@ -2,16 +2,18 @@ use std::collections::BTreeMap;
 
 use crate::{
     ClobError, ClobOperation, Fill, FillId, Market, MarketId, Order, OrderId, OrderStatus, Side,
-    TimeInForce,     Transaction, CLOB_NAMESPACE, MAX_MATCH_BATCH_FILLS,
+    TimeInForce, Transaction, CLOB_NAMESPACE, MAX_ACCOUNT_ORDERS, MAX_BOOK_ORDERS,
+    MAX_MATCH_BATCH_FILLS,
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{Hasher, Sha256};
-use nunchi_common::RuntimeContext;
+use nunchi_common::{Address, RuntimeContext};
 
 /// Deterministic in-memory matcher used by proposers and validator replay.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MatchEngine {
     books: BTreeMap<MarketId, Book>,
+    account_order_counts: BTreeMap<Address, usize>,
     max_fills: usize,
 }
 
@@ -39,6 +41,7 @@ impl MatchEngine {
     pub fn new() -> Self {
         Self {
             books: BTreeMap::new(),
+            account_order_counts: BTreeMap::new(),
             max_fills: MAX_MATCH_BATCH_FILLS,
         }
     }
@@ -103,11 +106,40 @@ impl MatchEngine {
             )?;
         }
 
+        engine.check_storage_limits()?;
+
         Ok(ReplayResult {
             fills,
             orders: order_updates,
             sequences,
         })
+    }
+
+    pub(crate) fn check_storage_limits(&self) -> Result<(), ClobError> {
+        for book in self.books.values() {
+            if book.bids.len() > MAX_BOOK_ORDERS || book.asks.len() > MAX_BOOK_ORDERS {
+                return Err(ClobError::BookFull);
+            }
+        }
+        for &count in self.account_order_counts.values() {
+            if count > MAX_ACCOUNT_ORDERS {
+                return Err(ClobError::AccountIndexFull);
+            }
+        }
+        Ok(())
+    }
+
+    fn increment_account_order(&mut self, owner: &Address) {
+        *self.account_order_counts.entry(owner.clone()).or_default() += 1;
+    }
+
+    fn decrement_account_order(&mut self, owner: &Address) {
+        if let Some(count) = self.account_order_counts.get_mut(owner) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.account_order_counts.remove(owner);
+            }
+        }
     }
 
     fn seed_resting_orders(
@@ -119,6 +151,7 @@ impl MatchEngine {
             let market = markets.get(&order.market).ok_or(ClobError::MarketNotFound)?;
             validate_order(market, order.price, order.original_base)?;
             if order.status.is_open() && order.remaining_base > 0 {
+                self.increment_account_order(&order.owner);
                 let book = self.books.entry(order.market).or_default();
                 insert_resting(book.side_mut(order.side), order.clone());
             }
@@ -185,74 +218,82 @@ impl MatchEngine {
         fills: &mut Vec<Fill>,
         order_updates: &mut BTreeMap<OrderId, Order>,
     ) -> Result<(), ClobError> {
-        let book = self.books.entry(taker.market).or_default();
-        let opposite = book.side_mut(taker.side.opposite());
-        let mut remaining_makers = Vec::with_capacity(opposite.len());
-        let makers = std::mem::take(opposite);
+        let mut closed_makers = Vec::new();
+        {
+            let book = self.books.entry(taker.market).or_default();
+            let opposite = book.side_mut(taker.side.opposite());
+            let mut remaining_makers = Vec::with_capacity(opposite.len());
+            let makers = std::mem::take(opposite);
 
-        for idx in 0..makers.len() {
-            if taker.remaining_base == 0 {
-                append_open_orders(&mut remaining_makers, &makers[idx..]);
-                break;
-            }
-            if fills.len() >= self.max_fills {
-                // Resting or expiring here would leave a crossed book. Later batches do not
-                // rematch resting orders, so reject the sweep instead of committing it.
-                if resting_crosses(&taker, &makers[idx..]) {
-                    return Err(ClobError::FillBudgetExceeded);
+            for idx in 0..makers.len() {
+                if taker.remaining_base == 0 {
+                    append_open_orders(&mut remaining_makers, &makers[idx..]);
+                    break;
                 }
-                append_open_orders(&mut remaining_makers, &makers[idx..]);
-                break;
-            }
-            let mut maker = makers[idx].clone();
-            if !maker.status.is_open() || maker.remaining_base == 0 {
-                continue;
-            }
-            if !taker.side.crosses(taker.price, maker.price) {
-                append_open_orders(&mut remaining_makers, &makers[idx..]);
-                break;
+                if fills.len() >= self.max_fills {
+                    // Resting or expiring here would leave a crossed book. Later batches do not
+                    // rematch resting orders, so reject the sweep instead of committing it.
+                    if resting_crosses(&taker, &makers[idx..]) {
+                        return Err(ClobError::FillBudgetExceeded);
+                    }
+                    append_open_orders(&mut remaining_makers, &makers[idx..]);
+                    break;
+                }
+                let mut maker = makers[idx].clone();
+                if !maker.status.is_open() || maker.remaining_base == 0 {
+                    continue;
+                }
+                if !taker.side.crosses(taker.price, maker.price) {
+                    append_open_orders(&mut remaining_makers, &makers[idx..]);
+                    break;
+                }
+
+                let base = taker.remaining_base.min(maker.remaining_base);
+                let quote = maker
+                    .price
+                    .checked_mul(base)
+                    .ok_or(ClobError::QuoteOverflow)?;
+                let fill_sequence = next_sequence(sequences, &taker.market)?;
+                let fill = Fill {
+                    id: fill_id(&taker.id, &maker.id, fill_sequence),
+                    market: taker.market,
+                    maker_order: maker.id,
+                    taker_order: taker.id,
+                    maker: maker.owner.clone(),
+                    taker: taker.owner.clone(),
+                    taker_side: taker.side,
+                    price: maker.price,
+                    base_quantity: base,
+                    quote_quantity: quote,
+                    sequence: fill_sequence,
+                    written_at_height: context.height,
+                    written_at_ms: context.timestamp_ms,
+                };
+
+                taker.remaining_base -= base;
+                taker.filled_base += base;
+                maker.remaining_base -= base;
+                maker.filled_base += base;
+                maker.status = if maker.remaining_base == 0 {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::PartiallyFilled
+                };
+                fills.push(fill);
+                order_updates.insert(maker.id, maker.clone());
+
+                if maker.status.is_open() && maker.remaining_base > 0 {
+                    remaining_makers.push(maker);
+                } else {
+                    closed_makers.push(maker.owner);
+                }
             }
 
-            let base = taker.remaining_base.min(maker.remaining_base);
-            let quote = maker
-                .price
-                .checked_mul(base)
-                .ok_or(ClobError::QuoteOverflow)?;
-            let fill_sequence = next_sequence(sequences, &taker.market)?;
-            let fill = Fill {
-                id: fill_id(&taker.id, &maker.id, fill_sequence),
-                market: taker.market,
-                maker_order: maker.id,
-                taker_order: taker.id,
-                maker: maker.owner.clone(),
-                taker: taker.owner.clone(),
-                taker_side: taker.side,
-                price: maker.price,
-                base_quantity: base,
-                quote_quantity: quote,
-                sequence: fill_sequence,
-                written_at_height: context.height,
-                written_at_ms: context.timestamp_ms,
-            };
-
-            taker.remaining_base -= base;
-            taker.filled_base += base;
-            maker.remaining_base -= base;
-            maker.filled_base += base;
-            maker.status = if maker.remaining_base == 0 {
-                OrderStatus::Filled
-            } else {
-                OrderStatus::PartiallyFilled
-            };
-            fills.push(fill);
-            order_updates.insert(maker.id, maker.clone());
-
-            if maker.status.is_open() && maker.remaining_base > 0 {
-                remaining_makers.push(maker);
-            }
+            *opposite = remaining_makers;
         }
-
-        *opposite = remaining_makers;
+        for owner in closed_makers {
+            self.decrement_account_order(&owner);
+        }
         taker.status = if taker.remaining_base == 0 {
             OrderStatus::Filled
         } else if time_in_force == TimeInForce::ImmediateOrCancel {
@@ -263,6 +304,8 @@ impl MatchEngine {
             OrderStatus::PartiallyFilled
         };
         if taker.status.is_open() && taker.remaining_base > 0 {
+            self.increment_account_order(&taker.owner);
+            let book = self.books.entry(taker.market).or_default();
             let same_side = book.side_mut(taker.side);
             insert_resting(same_side, taker.clone());
         } else {
@@ -306,6 +349,10 @@ impl MatchCursor {
 
     pub(crate) fn fill_len(&self) -> usize {
         self.fills.len()
+    }
+
+    pub(crate) fn check_storage_limits(&self) -> Result<(), ClobError> {
+        self.engine.check_storage_limits()
     }
 
     pub(crate) fn push(&mut self, tx: &Transaction) -> Result<(), ClobError> {
@@ -424,4 +471,6 @@ pub(crate) fn fills_equivalent(expected: &Fill, actual: &Fill) -> bool {
         && expected.base_quantity == actual.base_quantity
         && expected.quote_quantity == actual.quote_quantity
         && expected.sequence == actual.sequence
+        && expected.written_at_height == actual.written_at_height
+        && expected.written_at_ms == actual.written_at_ms
 }

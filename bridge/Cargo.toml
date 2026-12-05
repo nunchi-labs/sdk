@@ -26,6 +26,7 @@ commonware-cryptography = { workspace = true }
 commonware-macros = { workspace = true }
 commonware-parallel = { workspace = true }
 commonware-runtime = { workspace = true }
+commonware-utils = { workspace = true }
 futures = { workspace = true }
 jsonrpsee = { workspace = true, optional = true }
 rand = { workspace = true }
@@ -39,4 +40,3 @@ commonware-codec = { workspace = true }
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-storage = { workspace = true }
-commonware-utils = { workspace = true }
