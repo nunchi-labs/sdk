@@ -16,6 +16,7 @@ state = [
     "dep:commonware-storage",
     "dep:commonware-parallel",
     "dep:commonware-utils",
+    "dep:futures",
 ]
 
 [dependencies]
@@ -31,3 +32,4 @@ commonware-runtime = { workspace = true, optional = true }
 commonware-storage = { workspace = true, optional = true }
 commonware-parallel = { workspace = true, optional = true }
 commonware-utils = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }

@@ -3665,6 +3665,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "futures",
  "nunchi-crypto",
  "thiserror 2.0.20",
 ]

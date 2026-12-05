@@ -4,7 +4,7 @@ use commonware_codec::{Decode, Encode, RangeCfg};
 use commonware_cryptography::sha256;
 use commonware_storage::{merkle::Proof, mmr::Family};
 use commonware_cryptography::{Hasher, Sha256};
-use commonware_runtime::{deterministic, Runner as _};
+use commonware_runtime::{deterministic, Runner as _, Spawner as _, Supervisor as _};
 
 use crate::state_db::{
     max_state_proof_encode_size, verify_state_proof, verify_state_update, CommitState, Namespace,
@@ -280,10 +280,12 @@ fn state_commit_cancellation_during_flush_keeps_the_database() {
     use std::future::{poll_fn, Future};
     use std::pin::Pin;
     use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use std::task::Poll;
+    use std::time::Duration;
 
-    deterministic::Runner::default().start(|context| async move {
-        let mut state = QmdbState::init(context, "state-cancel-flush-test")
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let mut state = QmdbState::init(context.child("state"), "state-cancel-flush-test")
             .await
             .expect("init state");
         let key = Namespace::new(b"test-ns").key(0u8, b"flush-key");
@@ -318,9 +320,25 @@ fn state_commit_cancellation_during_flush_keeps_the_database() {
             state.get(&key).await.expect("staged read").as_deref(),
             Some(b"pending".as_slice())
         );
-        // A read that misses the parked batch finishes that flush and must not panic.
-        let other = Namespace::new(b"test-ns").key(0u8, b"other");
-        assert_eq!(state.get(&other).await.expect("unstaged read"), None);
+        // Two tasks that miss the parked batch each have their own waker. The flush must wake
+        // both when it finishes; resuming only the latest caller would leave the other pending.
+        let other_a = Namespace::new(b"test-ns").key(0u8, b"other-a");
+        let other_b = Namespace::new(b"test-ns").key(0u8, b"other-b");
+        state.set_flush_release_after(2);
+        let state = Arc::new(state);
+        let state_a = Arc::clone(&state);
+        let state_b = Arc::clone(&state);
+        let read_a = context.child("read_a").spawn(move |_| async move {
+            state_a.get(&other_a).await
+        });
+        let read_b = context.child("read_b").spawn(move |_| async move {
+            state_b.get(&other_b).await
+        });
+        let (read_a, read_b) = futures::future::join(read_a, read_b).await;
+        assert_eq!(read_a.expect("read a task").expect("unstaged read a"), None);
+        assert_eq!(read_b.expect("read b task").expect("unstaged read b"), None);
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("readers finished"));
+        state.set_flush_release_after(1);
         assert!(!flush_installed.load(Ordering::Acquire));
         assert_ne!(state.operation_bounds(), bounds_before);
         assert_eq!(
