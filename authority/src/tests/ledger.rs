@@ -8,6 +8,7 @@ use nunchi_crypto::PrivateKey;
 use crate::{
     db::AuthorityDB, types::normalize, AuthorityError, AuthorityLedger, AuthorityOperation,
     EpochNumber, MultisigPolicy, RegistryChange, Transaction, ValidatorId, MAX_EPOCH_LOOKAHEAD,
+    MAX_VALIDATORS,
 };
 
 #[derive(Default)]
@@ -863,5 +864,188 @@ fn policy_owner_cap_and_nonce_overflow_are_enforced() {
         .unwrap_err();
         assert_eq!(err, AuthorityError::NonceOverflow);
         assert!(ledger.policy().await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn seed_genesis_rejects_invalid_policy_and_validator_bounds() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let mut ledger = AuthorityLedger::new(MemoryState::default());
+        let signer = owner(1);
+        let validators = vec![validator(1)];
+
+        let duplicate_owners = MultisigPolicy {
+            owners: vec![signer.public_key(), signer.public_key()],
+            threshold: 1,
+        };
+        assert_eq!(
+            ledger
+                .seed_genesis(duplicate_owners, validators.clone(), 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+
+        let zero_threshold = MultisigPolicy {
+            owners: vec![signer.public_key()],
+            threshold: 0,
+        };
+        assert_eq!(
+            ledger
+                .seed_genesis(zero_threshold, validators.clone(), 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+
+        let too_many_owners = MultisigPolicy {
+            owners: (0..=nunchi_common::MAX_MULTISIG_SIGNERS as u64)
+                .map(|seed| owner(seed).public_key())
+                .collect(),
+            threshold: 1,
+        };
+        assert_eq!(
+            ledger
+                .seed_genesis(too_many_owners, validators.clone(), 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+        assert!(ledger.policy().await.unwrap().is_none());
+
+        let policy = policy(&[signer], 1);
+        assert_eq!(
+            ledger
+                .seed_genesis(policy.clone(), Vec::new(), 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+        let too_many_validators: Vec<_> = (0..=MAX_VALIDATORS as u64).map(validator).collect();
+        assert_eq!(too_many_validators.len(), MAX_VALIDATORS + 1);
+        assert_eq!(
+            ledger
+                .seed_genesis(policy.clone(), too_many_validators, 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+        assert!(ledger.db().validator_index().await.unwrap().is_empty());
+
+        ledger
+            .seed_genesis(policy.clone(), validators.clone(), 0)
+            .await
+            .unwrap();
+        ledger
+            .seed_genesis(policy.clone(), validators.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger
+                .seed_genesis(policy, vec![validator(2)], 0)
+                .await
+                .unwrap_err(),
+            AuthorityError::GenesisMismatch
+        );
+        let registry = ledger.epoch_registry(0).await.unwrap().unwrap();
+        assert_eq!(registry.players, validators);
+        assert_eq!(registry.dealers, validators);
+    });
+}
+
+#[test]
+fn add_validator_rejects_a_set_larger_than_the_maximum() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let owner = owner(1);
+        let validators: Vec<_> = (0..MAX_VALIDATORS as u64).map(validator).collect();
+        let mut ledger = AuthorityLedger::new(MemoryState::default());
+        submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Configure {
+                policy: policy(std::slice::from_ref(&owner), 1),
+                initial_validators: validators.clone(),
+                epoch: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+
+        let added = validator(10_000);
+        let change = RegistryChange::AddValidator {
+            validator: added.clone(),
+        };
+        let proposal = crate::proposal_id(&change, 0);
+        submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Propose {
+                change,
+                effective_epoch: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            submit(
+                &mut ledger,
+                &owner,
+                AuthorityOperation::Execute { proposal },
+                0,
+            )
+            .await
+            .unwrap_err(),
+            AuthorityError::InvalidPolicy
+        );
+        assert!(ledger.validator(&added).await.unwrap().is_none());
+        assert_eq!(
+            ledger.db().validator_index().await.unwrap().len(),
+            MAX_VALIDATORS
+        );
+        assert_eq!(
+            ledger.epoch_registry(0).await.unwrap().unwrap().players.len(),
+            MAX_VALIDATORS
+        );
+    });
+}
+
+#[test]
+fn remove_validator_skips_index_entries_without_schedules() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let (ledger, owners, validators) = configured().await;
+        let extra = validator(99);
+        let mut db = ledger.into_inner();
+        let mut index = db.validator_index().await.unwrap();
+        index.push(extra.clone());
+        db.set_validator_index(&index);
+        let mut ledger = AuthorityLedger::new(db);
+
+        let removed = validators[0].clone();
+        let kept = validators[1].clone();
+        govern(
+            &mut ledger,
+            &owners,
+            RegistryChange::RemoveValidator {
+                validator: removed.clone(),
+            },
+            1,
+            0,
+        )
+        .await;
+
+        assert!(ledger.validator(&extra).await.unwrap().is_none());
+        assert_eq!(
+            ledger.validator(&removed).await.unwrap().unwrap().removed_from,
+            Some(2)
+        );
+        let epoch_2 = ledger.epoch_registry(2).await.unwrap().unwrap();
+        assert_eq!(epoch_2.players, vec![kept.clone()]);
+        assert_eq!(epoch_2.dealers, vec![kept]);
+        assert!(!epoch_2.players.contains(&extra));
+        assert!(!epoch_2.players.contains(&removed));
+        // The dangling index entry is ignored, not deleted.
+        assert!(ledger.db().validator_index().await.unwrap().contains(&extra));
     });
 }

@@ -3,8 +3,8 @@ use crate::{
         external_account_id, multisig_account_id, AccountType, Address, MultisigPolicy, PrivateKey,
     },
     asset::{TokenName, TokenSymbol},
-    AccountPolicyGenesis, AllocationGenesis, CoinSpec, CoinsGenesis, FeeConfig, FeeGenesis, Ledger,
-    LedgerError, MultisigPolicyGenesis, TokenGenesis,
+    AccountPolicy, AccountPolicyGenesis, AllocationGenesis, CoinDB, CoinSpec, CoinsGenesis,
+    FeeConfig, FeeGenesis, Ledger, LedgerError, MultisigPolicyGenesis, TokenGenesis,
 };
 use commonware_runtime::{deterministic, Runner as _};
 use nunchi_common::QmdbState;
@@ -428,5 +428,302 @@ fn apply_genesis_is_atomic_when_later_token_allocation_fails() {
         );
         let first_coin = crate::TokenFactory::derive_coin_id(&alice, 0, &spec(1_000, None));
         assert!(ledger.token(&first_coin).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn apply_genesis_accepts_repeated_policy_and_matching_reregistration() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let a = PrivateKey::ed25519_from_seed(1);
+        let b = PrivateKey::ed25519_from_seed(2);
+        let policy = MultisigPolicy::new(2, vec![a.public_key(), b.public_key()]).unwrap();
+        let account_id = multisig_account_id(&policy);
+        let entry = AccountPolicyGenesis {
+            account_id: account_id.clone(),
+            policy: MultisigPolicyGenesis {
+                threshold: 2,
+                signers: vec![a.public_key(), b.public_key()],
+            },
+        };
+
+        // A repeated identical policy in one genesis is the same registration,
+        // not a conflicting rewrite.
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![entry.clone(), entry.clone()],
+            tokens: vec![],
+        };
+        ledger.apply_genesis(&genesis).await.expect("apply genesis");
+        ledger.apply_genesis(&genesis).await.expect("reapply genesis");
+
+        assert_eq!(
+            ledger.db().account_policy(&account_id).await.unwrap(),
+            Some(AccountPolicy::Multisig(policy))
+        );
+        assert_eq!(
+            ledger.account(&account_id).await.unwrap().kind,
+            AccountType::Multisig
+        );
+    });
+}
+
+#[test]
+fn apply_genesis_rejects_conflicting_stored_account_policy_without_writes() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let a = PrivateKey::ed25519_from_seed(1);
+        let b = PrivateKey::ed25519_from_seed(2);
+        let alice = address(&a);
+        let genesis_policy =
+            MultisigPolicy::new(2, vec![a.public_key(), b.public_key()]).unwrap();
+        let account_id = multisig_account_id(&genesis_policy);
+        let stored = MultisigPolicy::new(1, vec![a.public_key()]).unwrap();
+        let stored_policy = AccountPolicy::Multisig(stored);
+
+        let mut db = ledger.into_inner();
+        db.set_account_policy(&account_id, &stored_policy);
+        ledger = Ledger::new(db);
+
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![AccountPolicyGenesis {
+                account_id: account_id.clone(),
+                policy: MultisigPolicyGenesis {
+                    threshold: 2,
+                    signers: vec![a.public_key(), b.public_key()],
+                },
+            }],
+            tokens: vec![TokenGenesis {
+                issuer: alice.clone(),
+                spec: spec(1_000, None),
+                allocations: vec![],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&genesis).await.unwrap_err(),
+            LedgerError::AccountPolicyMismatch(Box::new(account_id.clone()))
+        );
+        assert_eq!(
+            ledger.db().account_policy(&account_id).await.unwrap(),
+            Some(stored_policy)
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        let coin = crate::TokenFactory::derive_coin_id(&alice, 0, &spec(1_000, None));
+        assert!(ledger.token(&coin).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn apply_genesis_rejects_invalid_spec_and_factory_nonce_overflow() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let alice = address(&PrivateKey::ed25519_from_seed(1));
+        let over_max = CoinsGenesis {
+            fees: None,
+            account_policies: vec![],
+            tokens: vec![TokenGenesis {
+                issuer: alice.clone(),
+                spec: spec(10, Some(5)),
+                allocations: vec![],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&over_max).await.unwrap_err(),
+            LedgerError::MaxSupplyExceeded {
+                max: 5,
+                attempted: 10,
+            }
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+
+        let mut db = ledger.into_inner();
+        db.set_factory_nonce(u64::MAX);
+        ledger = Ledger::new(db);
+        let overflow = CoinsGenesis {
+            fees: None,
+            account_policies: vec![],
+            tokens: vec![TokenGenesis {
+                issuer: alice,
+                spec: spec(1, None),
+                allocations: vec![],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&overflow).await.unwrap_err(),
+            LedgerError::NonceOverflow
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), u64::MAX);
+    });
+}
+
+#[test]
+fn apply_genesis_rejects_token_that_already_exists() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let a = PrivateKey::ed25519_from_seed(1);
+        let b = PrivateKey::ed25519_from_seed(2);
+        let alice = address(&a);
+        let token_spec = spec(1_000, None);
+        let coin = ledger
+            .create_token(alice.clone(), token_spec.clone())
+            .await
+            .unwrap();
+        let mut db = ledger.into_inner();
+        // Rewind the factory so genesis would derive the coin that already exists.
+        db.set_factory_nonce(0);
+        ledger = Ledger::new(db);
+
+        let policy = MultisigPolicy::new(2, vec![a.public_key(), b.public_key()]).unwrap();
+        let account_id = multisig_account_id(&policy);
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![AccountPolicyGenesis {
+                account_id: account_id.clone(),
+                policy: MultisigPolicyGenesis {
+                    threshold: 2,
+                    signers: vec![a.public_key(), b.public_key()],
+                },
+            }],
+            tokens: vec![TokenGenesis {
+                issuer: alice.clone(),
+                spec: token_spec,
+                allocations: vec![],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&genesis).await.unwrap_err(),
+            LedgerError::DuplicateToken(coin)
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        assert_eq!(ledger.balance(&alice, &coin).await.unwrap(), 1_000);
+        assert_eq!(
+            ledger.account(&account_id).await.unwrap().kind,
+            AccountType::External
+        );
+    });
+}
+
+#[test]
+fn apply_genesis_credits_repeated_recipient_and_zero_supply_token() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let alice = address(&PrivateKey::ed25519_from_seed(1));
+        let bob = address(&PrivateKey::ed25519_from_seed(2));
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![],
+            tokens: vec![
+                TokenGenesis {
+                    issuer: alice.clone(),
+                    spec: spec(500, None),
+                    allocations: vec![
+                        AllocationGenesis {
+                            account: bob.clone(),
+                            amount: 200,
+                        },
+                        AllocationGenesis {
+                            account: bob.clone(),
+                            amount: 300,
+                        },
+                    ],
+                },
+                TokenGenesis {
+                    issuer: alice.clone(),
+                    spec: spec(0, Some(0)),
+                    allocations: vec![],
+                },
+            ],
+        };
+        ledger.apply_genesis(&genesis).await.expect("apply genesis");
+
+        let funded = crate::TokenFactory::derive_coin_id(&alice, 0, &spec(500, None));
+        let empty = crate::TokenFactory::derive_coin_id(&alice, 1, &spec(0, Some(0)));
+        assert_eq!(ledger.balance(&bob, &funded).await.unwrap(), 500);
+        assert_eq!(ledger.balance(&alice, &funded).await.unwrap(), 0);
+        assert_eq!(
+            ledger.token(&empty).await.unwrap().unwrap().total_supply,
+            0
+        );
+        assert_eq!(ledger.balance(&alice, &empty).await.unwrap(), 0);
+    });
+}
+
+#[test]
+fn apply_genesis_rejects_issuer_balance_overflow_when_unallocated() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let alice = address(&PrivateKey::ed25519_from_seed(1));
+        let token_spec = spec(1, None);
+        let coin = crate::TokenFactory::derive_coin_id(&alice, 0, &token_spec);
+        let mut db = ledger.into_inner();
+        db.set_balance(&alice, &coin, u128::MAX);
+        ledger = Ledger::new(db);
+
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![],
+            tokens: vec![TokenGenesis {
+                issuer: alice.clone(),
+                spec: token_spec,
+                allocations: vec![],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&genesis).await.unwrap_err(),
+            LedgerError::BalanceOverflow
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        assert_eq!(ledger.balance(&alice, &coin).await.unwrap(), u128::MAX);
+        assert!(ledger.token(&coin).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn apply_genesis_rejects_allocation_overflow_against_existing_balance() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let alice = address(&PrivateKey::ed25519_from_seed(1));
+        let bob = address(&PrivateKey::ed25519_from_seed(2));
+        let token_spec = spec(100, None);
+        let coin = crate::TokenFactory::derive_coin_id(&alice, 0, &token_spec);
+        let mut db = ledger.into_inner();
+        db.set_balance(&bob, &coin, u128::MAX - 50);
+        ledger = Ledger::new(db);
+
+        // The two allocations sum to the supply, but the second one cannot be
+        // added to Bob's existing balance.
+        let genesis = CoinsGenesis {
+            fees: None,
+            account_policies: vec![],
+            tokens: vec![TokenGenesis {
+                issuer: alice,
+                spec: token_spec,
+                allocations: vec![
+                    AllocationGenesis {
+                        account: bob.clone(),
+                        amount: 40,
+                    },
+                    AllocationGenesis {
+                        account: bob.clone(),
+                        amount: 60,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            ledger.apply_genesis(&genesis).await.unwrap_err(),
+            LedgerError::BalanceOverflow
+        );
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        assert_eq!(ledger.balance(&bob, &coin).await.unwrap(), u128::MAX - 50);
+        assert!(ledger.token(&coin).await.unwrap().is_none());
     });
 }

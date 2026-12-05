@@ -223,3 +223,25 @@ fn operation_max_encode_size_covers_encoded_variants() {
     assert!(grant_op.encode().len() <= AccessControlOperation::MAX_ENCODE_SIZE);
     assert!(revoke_op.encode().len() <= AccessControlOperation::MAX_ENCODE_SIZE);
 }
+
+#[test]
+fn invalid_single_signature_is_rejected_before_state_changes() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let owner_key = PrivateKey::ed25519_from_seed(1);
+        let owner = address(&owner_key);
+        let member = address(&PrivateKey::ed25519_from_seed(2));
+        let scope = ScopeId::module(b"example");
+        ledger.register_scope(scope, owner.clone()).await.unwrap();
+
+        let mut tx = Transaction::sign(&owner_key, 0, grant(scope, WRITER, member.clone()));
+        tx.payload.nonce = 1;
+        assert!(tx.verify().is_err());
+        assert!(matches!(
+            ledger.apply_transaction(&tx).await,
+            Err(AccessControlError::BadSignature(_))
+        ));
+        assert_eq!(ledger.nonce(&owner).await.unwrap(), 0);
+        assert!(!ledger.has_role(&member, &scope, WRITER).await.unwrap());
+    });
+}
