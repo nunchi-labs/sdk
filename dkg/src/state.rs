@@ -870,6 +870,7 @@ where
         Ok(Player {
             player: crypto_player,
             acks,
+            unpersisted: BTreeMap::new(),
         })
     }
 }
@@ -991,12 +992,18 @@ impl<V: Variant, C: Signer> Dealer<V, C> {
     }
 }
 
+/// Unpersisted dealing and ack awaiting retry after a transient storage failure.
+type PendingDealing<V, P> = (DealerPubMsg<V>, DealerPrivMsg, PlayerAck<P>);
+
 /// Internal state for a player in the current round.
 pub struct Player<V: Variant, C: Signer> {
     player: CryptoPlayer<V, C>,
-    /// Acks we've generated, keyed by dealer. Once we generate an ack for a dealer,
-    /// we will not generate a different one (to avoid conflicting votes).
+    /// Acks we've generated and durably persisted, keyed by dealer. Once we generate
+    /// an ack for a dealer, we will not generate a different one (to avoid conflicting votes).
     acks: BTreeMap<C::PublicKey, PlayerAck<C::PublicKey>>,
+    /// Dealings already committed inside `self.player` whose journal write failed.
+    /// Retried on redelivery so a transient storage error never permanently drops the ack.
+    unpersisted: BTreeMap<C::PublicKey, PendingDealing<V, C::PublicKey>>,
 }
 
 /// Public DKG output together with this player's secret share.
@@ -1018,13 +1025,29 @@ impl<V: Variant, C: Signer> Player<V, C> {
         E: Clock + RuntimeStorage + Metrics + CryptoRng,
         M: Faults,
     {
-        // If we've already generated an ack, return the cached version
+        // If we've already persisted and generated an ack, return the cached version.
         if let Some(ack) = self.acks.get(&dealer) {
             return Some(ack.clone());
         }
 
-        // Otherwise generate a new ack. `dealer_message` records the dealing in the player
-        // view before we can persist it, and a second call then returns `Ok(None)`.
+        // If a previous call committed the dealing in `self.player` but failed to persist it,
+        // retry persisting that exact dealing before emitting the ack.
+        if let Some((saved_pub, saved_priv, saved_ack)) = self.unpersisted.get(&dealer) {
+            if let Err(err) = storage
+                .append_dealing(epoch, dealer.clone(), saved_pub.clone(), saved_priv.clone())
+                .await
+            {
+                error!(?epoch, ?dealer, %err, "failed to persist retried DKG dealing");
+                return None;
+            }
+            let ack = saved_ack.clone();
+            self.unpersisted.remove(&dealer);
+            self.acks.insert(dealer, ack.clone());
+            return Some(ack);
+        }
+
+        // Otherwise generate a new ack. `dealer_message` records the dealing in `self.player`
+        // before we can persist it, so stash it in `self.unpersisted` if persistence fails.
         let Ok(Some(ack)) = self.player.dealer_message::<M>(
             dealer.clone(),
             pub_msg.clone(),
@@ -1033,10 +1056,11 @@ impl<V: Variant, C: Signer> Player<V, C> {
             return None;
         };
         if let Err(err) = storage
-            .append_dealing(epoch, dealer.clone(), pub_msg, priv_msg)
+            .append_dealing(epoch, dealer.clone(), pub_msg.clone(), priv_msg.clone())
             .await
         {
             error!(?epoch, ?dealer, %err, "failed to persist DKG dealing");
+            self.unpersisted.insert(dealer, (pub_msg, priv_msg, ack));
             return None;
         }
         self.acks.insert(dealer, ack.clone());

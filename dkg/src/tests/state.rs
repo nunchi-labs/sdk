@@ -1264,6 +1264,7 @@ fn closed_storage_handles_return_storage_closed() {
             player_signer.public_key(),
         )
         .await;
+        let player_pk = player_signer.public_key();
         let mut player = storage
             .create_player::<ed25519::PrivateKey, N3f1>(epoch, player_signer, round_info)
             .expect("player should be created");
@@ -1287,10 +1288,40 @@ fn closed_storage_handles_return_storage_closed() {
         );
         assert!(matches!(
             storage
-                .append_dealing(epoch, dealer_pk, pub_msg, priv_msg)
+                .append_dealing(epoch, dealer_pk.clone(), pub_msg.clone(), priv_msg.clone())
                 .await,
             Err(StorageError::StorageClosed)
         ));
+        drop(storage);
+
+        // Once storage is available again, redelivering the dealing must persist it
+        // and emit the cached ack instead of permanently losing it.
+        let mut recovered = init_storage(
+            context.child("player_recovered"),
+            "closed_player",
+            TEST_STORAGE_KEY,
+            TEST_NAMESPACE.to_vec(),
+            player_pk,
+        )
+        .await;
+        let ack = player
+            .handle::<_, N3f1>(
+                &mut recovered,
+                epoch,
+                dealer_pk.clone(),
+                pub_msg.clone(),
+                priv_msg.clone(),
+            )
+            .await
+            .expect("retried dealing must persist and return its ack");
+        assert_eq!(recovered.dealings(epoch).len(), 1);
+        assert_eq!(
+            player
+                .handle::<_, N3f1>(&mut recovered, epoch, dealer_pk, pub_msg, priv_msg)
+                .await,
+            Some(ack),
+            "subsequent deliveries must return the same cached ack"
+        );
     });
 }
 
