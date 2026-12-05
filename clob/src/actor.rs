@@ -1008,6 +1008,8 @@ pub(crate) fn select_bounded_orders(
 
 const MAX_CROSS_PREFIX_TRIALS: usize = 64;
 
+type AccountCrossPrefixes = BTreeMap<Address, Vec<(usize, u128)>>;
+
 fn find_chosen_deferred_match(
     chosen: &[Transaction],
     deferred: &[Transaction],
@@ -1016,12 +1018,13 @@ fn find_chosen_deferred_match(
     max_fills: usize,
 ) -> Option<Vec<Transaction>> {
     let mut chosen_by_account: BTreeMap<Address, Vec<Transaction>> = BTreeMap::new();
-    let mut chosen_prices: BTreeMap<(MarketId, Side), BTreeMap<Address, u128>> = BTreeMap::new();
+    // Per (market, side, account), keep only Pareto-improving (prefix_len, price)
+    // points so matching always uses the shortest contiguous chosen prefix.
+    let mut chosen_prefixes: BTreeMap<(MarketId, Side), AccountCrossPrefixes> = BTreeMap::new();
     for tx in chosen {
-        chosen_by_account
-            .entry(tx.account_id.clone())
-            .or_default()
-            .push(tx.clone());
+        let chain = chosen_by_account.entry(tx.account_id.clone()).or_default();
+        chain.push(tx.clone());
+        let prefix_len = chain.len();
         if let ClobOperation::PlaceOrder {
             market,
             side,
@@ -1029,18 +1032,24 @@ fn find_chosen_deferred_match(
             ..
         } = tx.payload.operation
         {
-            chosen_prices
+            let entries = chosen_prefixes
                 .entry((market, side))
                 .or_default()
                 .entry(tx.account_id.clone())
-                .and_modify(|best| match side {
-                    Side::Bid => *best = (*best).max(price),
-                    Side::Ask => *best = (*best).min(price),
-                })
-                .or_insert(price);
+                .or_default();
+            let improves = match entries.last() {
+                None => true,
+                Some(&(_, best)) => match side {
+                    Side::Bid => price > best,
+                    Side::Ask => price < best,
+                },
+            };
+            if improves {
+                entries.push((prefix_len, price));
+            }
         }
     }
-    if chosen_prices.is_empty() {
+    if chosen_prefixes.is_empty() {
         return None;
     }
 
@@ -1078,24 +1087,25 @@ fn find_chosen_deferred_match(
             else {
                 continue;
             };
-            let Some(counterparties) = chosen_prices.get(&(market, side.opposite())) else {
+            let Some(counterparties) = chosen_prefixes.get(&(market, side.opposite())) else {
                 continue;
             };
             let d_prefix = &d_chain[..=j];
-            for (acct_c, &maker_price) in counterparties {
-                if !side.crosses(price, maker_price) {
+            for (acct_c, prefixes) in counterparties {
+                let Some(&(c_prefix_len, _)) = prefixes
+                    .iter()
+                    .find(|&&(_, maker_price)| side.crosses(price, maker_price))
+                else {
+                    continue;
+                };
+                if c_prefix_len + d_prefix.len() > max_orders {
                     continue;
                 }
                 let Some(c_chain) = chosen_by_account.get(acct_c) else {
                     continue;
                 };
-                if c_chain.len() + d_prefix.len() > max_orders {
-                    continue;
-                }
-                for (first, second) in [
-                    (c_chain.as_slice(), d_prefix),
-                    (d_prefix, c_chain.as_slice()),
-                ] {
+                let c_prefix = &c_chain[..c_prefix_len];
+                for (first, second) in [(c_prefix, d_prefix), (d_prefix, c_prefix)] {
                     if trials >= MAX_CROSS_PREFIX_TRIALS {
                         return None;
                     }

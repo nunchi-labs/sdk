@@ -3060,6 +3060,37 @@ fn select_bounded_orders_matches_deferred_later_nonce_against_chosen_counterpart
 }
 
 #[test]
+fn select_bounded_orders_uses_shortest_crossing_prefix_of_chosen_account() {
+    let maker = PrivateKey::from_seed(80);
+    let taker = PrivateKey::from_seed(81);
+
+    // `maker` fills all 3 slots of the non-filling prefix for max_orders = 4
+    // with `m0` (bid @ 100), `m1` (bid @ 10), `m2` (bid @ 10). The full maker
+    // chain (3) plus `taker`'s `[t0, t1]` (2) would exceed max_orders = 4, but
+    // trimming to `maker`'s shortest crossing prefix `[m0]` gives `[m0, t0, t1]`.
+    let m0 = place_tx(&maker, 0, Side::Bid, 100, 2, TimeInForce::GoodTilCancelled);
+    let m1 = place_tx(&maker, 1, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let m2 = place_tx(&maker, 2, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let t0 = place_tx(&taker, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let t1 = place_tx(&taker, 1, Side::Ask, 100, 2, TimeInForce::ImmediateOrCancel);
+
+    let markets = test_markets();
+    let mut sequences = BTreeMap::new();
+    sequences.insert(market(), 0);
+    let mut counter =
+        crate::actor::ProposalFillCount::new(&[], &markets, sequences, context(1)).unwrap();
+
+    let selected = crate::actor::select_bounded_orders(
+        &[m0.clone(), m1, m2, t0.clone(), t1.clone()],
+        |batch| counter.fill_count(batch),
+        4,
+        4,
+    );
+    assert_eq!(selected, vec![m0, t0, t1]);
+    assert_eq!(counter.fill_count(&selected).unwrap(), 1);
+}
+
+#[test]
 fn apply_match_batch_rejects_tampered_fill_timestamp_or_height() {
     deterministic::Runner::default().start(|_| async move {
         let mut ledger = ClobLedger::new(MemoryStore::default());
