@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 nunchi-crypto = { path = "../../../crypto" }
 nunchi-common = { path = "../../../common" }
+nunchi-coins = { path = "../../../coins", default-features = false }
 commonware-codec = "2026.11.0"
 commonware-cryptography = "2026.11.0"
 hex = "0.4"

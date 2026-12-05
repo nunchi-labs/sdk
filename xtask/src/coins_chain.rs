@@ -63,7 +63,9 @@ impl Generate {
     }
 
     pub fn run(self) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let manifest_path = manifest_path(&self.out);
+        let out = normalize_required_path(self.out)?;
+        let manifest_path = manifest_path(&out);
+        let storage_dir = normalize_path(self.storage_dir)?;
         let genesis_path = normalize_path(self.genesis_path)?;
         let mut manifest = generate_local_testnet(LocalTestnetConfig {
             validators: self.validators,
@@ -71,10 +73,10 @@ impl Generate {
             base_port: self.base_port,
             base_rpc_port: self.base_rpc_port,
             base_metrics_port: self.base_metrics_port,
-            base_data_dir: self.out,
+            base_data_dir: out,
             bind_ip: self.bind_ip,
             public_ips: (!self.public_host.is_empty()).then_some(self.public_host),
-            storage_dir: self.storage_dir,
+            storage_dir,
             genesis_path,
             indexer_url: self.indexer_url,
             seed: self.seed,
@@ -96,13 +98,36 @@ fn coins_chain_executable() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("coins-chain-node"))
 }
 
+fn normalize_required_path(path: PathBuf) -> Result<PathBuf, std::io::Error> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
 fn normalize_path(path: Option<PathBuf>) -> Result<Option<PathBuf>, std::io::Error> {
-    path.map(|path| {
-        if path.is_absolute() {
-            Ok(path)
-        } else {
-            Ok(std::env::current_dir()?.join(path))
-        }
-    })
-    .transpose()
+    path.map(normalize_required_path).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_paths_resolves_relative_and_preserves_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            normalize_required_path(PathBuf::from("testnet")).unwrap(),
+            cwd.join("testnet")
+        );
+        let abs = std::env::temp_dir().join("xtask-abs");
+        assert_eq!(normalize_required_path(abs.clone()).unwrap(), abs);
+        assert_eq!(normalize_path(None).unwrap(), None);
+        assert_eq!(
+            normalize_path(Some(PathBuf::from("storage"))).unwrap(),
+            Some(cwd.join("storage"))
+        );
+        assert_eq!(normalize_path(Some(abs.clone())).unwrap(), Some(abs));
+    }
 }

@@ -21,12 +21,15 @@ import { z } from "zod";
 import type { Env } from "./env.d.ts";
 import { handleIndexWrite } from "./index-write.ts";
 import {
+  MAX_QUERY_LENGTH,
+  buildFTSQuery,
   buildFileTree,
   topLevelDirectories,
   buildSnippets,
   formatSnippet,
   formatWithLineNumbers,
   getLanguage,
+  isAllowedMcpOrigin,
   isValidPath,
   parseWorkspaceMembers,
   parseCrateInfo,
@@ -159,6 +162,7 @@ export class NunchiMCP extends McpAgent<Env, {}, {}> {
           .describe("Git ref. `HEAD` is the current checkout. Defaults to HEAD when indexed."),
         max_results: z
           .number()
+          .int()
           .optional()
           .default(10)
           .describe(
@@ -166,6 +170,18 @@ export class NunchiMCP extends McpAgent<Env, {}, {}> {
           ),
       },
       async ({ query, mode, crate, file_type, version, max_results }) => {
+        if (query.trim().length > MAX_QUERY_LENGTH) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: Query exceeds maximum length of ${MAX_QUERY_LENGTH} characters`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
         // Substring mode requires at least 3 characters (trigram tokenizer)
         if (mode === "substring" && query.trim().length < 3) {
           return {
@@ -622,59 +638,11 @@ export class NunchiMCP extends McpAgent<Env, {}, {}> {
     query: string,
     mode: "substring" | "word"
   ): { ftsQuery: string | null; snippetMatcher: (line: string) => number } {
-    const trimmed = query.trim();
-
-    if (mode === "substring") {
-      // Trigram requires at least 3 characters
-      if (trimmed.length < 3) {
-        return { ftsQuery: null, snippetMatcher: () => 0 };
-      }
-      // Escape double quotes for FTS5
-      const escaped = trimmed.replace(/"/g, '""');
-      const queryLower = trimmed.toLowerCase();
-      return {
-        ftsQuery: `"${escaped}"`,
-        // Substring mode: count occurrences
-        snippetMatcher: (line) => {
-          let count = 0;
-          let idx = 0;
-          while ((idx = line.indexOf(queryLower, idx)) !== -1) {
-            count++;
-            idx += queryLower.length;
-          }
-          return count;
-        },
-      };
-    } else {
-      // Word mode: escape special chars and add prefix matching
-      const escaped = trimmed.replace(/["()*:^-]/g, " ").trim();
-      const words = escaped.split(/\s+/).filter((w) => w.length > 0);
-      if (words.length === 0) {
-        return { ftsQuery: null, snippetMatcher: () => 0 };
-      }
-      const ftsQuery = words.map((w) => `${w}*`).join(" ");
-      const wordsLower = words.map((w) => w.toLowerCase());
-      return {
-        ftsQuery,
-        // Word mode: count total occurrences of all query words
-        snippetMatcher: (line) => {
-          let count = 0;
-          for (const word of wordsLower) {
-            let idx = 0;
-            while ((idx = line.indexOf(word, idx)) !== -1) {
-              count++;
-              idx += word.length;
-            }
-          }
-          return count;
-        },
-      };
-    }
+    return buildFTSQuery(query, mode);
   }
 }
 
 // Create MCP handler using McpAgent.serve() for proper session management
-// CORS is handled automatically by the WorkerTransport with permissive defaults
 const mcpHandler = McpAgent.serve("/", { binding: "MCP" });
 
 // Worker fetch handler
@@ -685,6 +653,10 @@ export default {
     const indexResponse = await handleIndexWrite(request, env);
     if (indexResponse !== null) {
       return indexResponse;
+    }
+
+    if (!isAllowedMcpOrigin(request.headers.get("origin"))) {
+      return new Response("forbidden origin", { status: 403 });
     }
 
     // Route all other requests to the MCP agent (handles CORS including OPTIONS preflight)

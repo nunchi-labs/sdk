@@ -1,5 +1,5 @@
 import type { Env } from "./env.d.ts";
-import { isValidPath } from "./utils.ts";
+import { isSafeRef, isValidPath } from "./utils.ts";
 
 const INDEX_BUILD_BATCH_SIZE = 20; // D1 has 100 bind param limit, 20 rows × 3 cols = 60
 
@@ -12,22 +12,15 @@ type IndexRequest =
   | { op: "batch"; version: string; reset: boolean; files: IndexFile[] }
   | { op: "prune"; keep: string[] };
 
-// Git tags may contain slashes (`release/1.0`). Reject traversal, empty
-// segments, and characters git itself refuses in a ref name.
-function isSafeRef(ref: string): boolean {
-  if (ref.length === 0 || ref.length >= 200 || ref.includes("..")) {
-    return false;
-  }
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/.test(ref);
-}
-
 // Write one batch of this repository into D1. `just mcp-index` reads git in Node
 // (the Worker isolate cannot spawn git) and posts batches here. The first batch
 // for a ref sets `reset` so HEAD is replaced with the current working tree.
 async function applyIndex(env: Env, body: IndexRequest): Promise<{ files: number }> {
-  const session = env.SEARCH_DB.withSession("first-primary");
-
   if (body.op === "prune") {
+    if (!Array.isArray(body.keep) || !body.keep.every((entry) => typeof entry === "string")) {
+      throw new Error("prune keep must be an array of strings");
+    }
+    const session = env.SEARCH_DB.withSession("first-primary");
     const indexed = await session
       .prepare("SELECT version FROM versions")
       .all<{ version: string }>();
@@ -43,15 +36,23 @@ async function applyIndex(env: Env, body: IndexRequest): Promise<{ files: number
     return { files: 0 };
   }
 
-  if (!isSafeRef(body.version)) {
-    throw new Error(`invalid ref '${body.version}'`);
+  if (typeof body.version !== "string" || !isSafeRef(body.version)) {
+    throw new Error(`invalid ref '${String(body.version)}'`);
   }
+  if (!Array.isArray(body.files)) {
+    throw new Error("batch files must be an array");
+  }
+
+  const session = env.SEARCH_DB.withSession("first-primary");
   if (body.reset) {
     await session.prepare("DELETE FROM files WHERE version = ?").bind(body.version).run();
   }
 
   const files = body.files.filter(
     (file) =>
+      file !== null &&
+      typeof file === "object" &&
+      typeof file.path === "string" &&
       isValidPath(file.path) &&
       typeof file.content === "string" &&
       file.content.length <= 512 * 1024
@@ -61,7 +62,9 @@ async function applyIndex(env: Env, body: IndexRequest): Promise<{ files: number
     const placeholders = batch.map(() => "(?, ?, ?)").join(", ");
     const params = batch.flatMap((file) => [body.version, file.path, file.content]);
     await session
-      .prepare(`INSERT OR REPLACE INTO files (version, path, content) VALUES ${placeholders}`)
+      .prepare(
+        `INSERT INTO files (version, path, content) VALUES ${placeholders} ON CONFLICT(version, path) DO UPDATE SET content = excluded.content`
+      )
       .bind(...params)
       .run();
   }

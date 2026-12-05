@@ -33,7 +33,7 @@ export function parseRpcResponse(text: string): { error?: { message: string }; r
   return JSON.parse(quoteLargeJsonIntegers(text)) as { error?: { message: string }; result?: unknown };
 }
 
-const LARGE_JSON_INT = /(-?\d{16,})(?=\s*[,}\]])/g;
+const LARGE_JSON_INT = /(^|[:,\[\s])(-?\d{16,})(?=\s*[,}\]]|$)/g;
 
 function quoteLargeJsonIntegers(text: string): string {
   let quoted = "";
@@ -42,7 +42,7 @@ function quoteLargeJsonIntegers(text: string): string {
     if (text[index] !== '"') {
       const nextString = text.indexOf('"', index);
       const end = nextString === -1 ? text.length : nextString;
-      quoted += text.slice(index, end).replace(LARGE_JSON_INT, '"$1"');
+      quoted += text.slice(index, end).replace(LARGE_JSON_INT, '$1"$2"');
       index = end;
       continue;
     }

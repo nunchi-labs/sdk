@@ -330,3 +330,99 @@ export function buildFileTree(files: string[], prefix: string): string {
 
   return lines.join("\n");
 }
+
+export const MAX_QUERY_LENGTH = 256;
+export const MAX_QUERY_WORDS = 16;
+
+// Git tags may contain slashes (`release/1.0`). Reject traversal, leading dashes,
+// empty segments, and characters git itself refuses in a ref name.
+export function isSafeRef(ref: string): boolean {
+  if (ref.length === 0 || ref.length >= 200 || ref.includes("..")) {
+    return false;
+  }
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/.test(ref);
+}
+
+/**
+ * Only allow non-browser clients (no Origin header) or local browser origins
+ * to talk to the local MCP HTTP endpoint.
+ */
+export function isAllowedMcpOrigin(origin: string | null): boolean {
+  if (origin === null) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return (
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "[::1]" ||
+      parsed.hostname === "::1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build a safe FTS5 query and snippet matcher for substring or word search.
+ * Word tokens are always quoted so FTS5 operators (OR/AND/NOT/NEAR) and column
+ * prefixes cannot be injected.
+ */
+export function buildFTSQuery(
+  query: string,
+  mode: "substring" | "word"
+): { ftsQuery: string | null; snippetMatcher: (line: string) => number } {
+  const trimmed = query.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_QUERY_LENGTH) {
+    return { ftsQuery: null, snippetMatcher: () => 0 };
+  }
+
+  if (mode === "substring") {
+    if (trimmed.length < 3) {
+      return { ftsQuery: null, snippetMatcher: () => 0 };
+    }
+    const escaped = trimmed.replace(/"/g, '""');
+    const queryLower = trimmed.toLowerCase();
+    return {
+      ftsQuery: `"${escaped}"`,
+      snippetMatcher: (line) => {
+        let count = 0;
+        let idx = 0;
+        while ((idx = line.indexOf(queryLower, idx)) !== -1) {
+          count++;
+          idx += queryLower.length;
+        }
+        return count;
+      },
+    };
+  }
+
+  const escaped = trimmed.replace(/["()*:^-]/g, " ").trim();
+  const words = escaped
+    .split(/\s+/)
+    .filter((w) => w.length > 0)
+    .slice(0, MAX_QUERY_WORDS);
+  if (words.length === 0) {
+    return { ftsQuery: null, snippetMatcher: () => 0 };
+  }
+  const ftsQuery = words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(" ");
+  const wordsLower = words.map((w) => w.toLowerCase());
+  return {
+    ftsQuery,
+    snippetMatcher: (line) => {
+      let count = 0;
+      for (const word of wordsLower) {
+        let idx = 0;
+        while ((idx = line.indexOf(word, idx)) !== -1) {
+          count++;
+          idx += word.length;
+        }
+      }
+      return count;
+    },
+  };
+}

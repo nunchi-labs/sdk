@@ -6,9 +6,10 @@
  */
 
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { isSafeRef } from "./utils.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -85,6 +86,9 @@ export async function listRepoRefs(repoRoot: string): Promise<string[]> {
 
 /** Tracked, indexable paths for one ref. `HEAD` uses the working tree. */
 export async function listRepoFiles(repoRoot: string, ref: string): Promise<string[]> {
+  if (!isSafeRef(ref)) {
+    throw new Error(`invalid ref '${ref}'`);
+  }
   const args = ref === "HEAD" ? ["ls-files", "-z"] : ["ls-tree", "-r", "--name-only", "-z", ref];
   const { stdout } = await execFileAsync("git", args, {
     cwd: repoRoot,
@@ -103,16 +107,24 @@ export async function readRepoFile(
   ref: string,
   filePath: string
 ): Promise<string | null> {
-  if (!isIndexablePath(filePath)) {
+  if (!isSafeRef(ref) || !isIndexablePath(filePath)) {
     return null;
   }
   if (ref === "HEAD") {
-    const root = path.resolve(repoRoot);
-    const full = path.resolve(root, filePath);
-    if (full !== root && !full.startsWith(root + path.sep)) {
-      return null;
-    }
     try {
+      const root = await realpath(repoRoot);
+      const full = path.resolve(root, filePath);
+      if (full !== root && !full.startsWith(root + path.sep)) {
+        return null;
+      }
+      const stat = await lstat(full);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_INDEX_BYTES) {
+        return null;
+      }
+      const realParent = await realpath(path.dirname(full));
+      if (realParent !== root && !realParent.startsWith(root + path.sep)) {
+        return null;
+      }
       const bytes = await readFile(full);
       if (bytes.length > MAX_INDEX_BYTES || bytes.includes(0)) {
         return null;

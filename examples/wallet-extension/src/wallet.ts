@@ -42,6 +42,8 @@ export const NONCE_CURSOR_STORAGE = "nonceCursor";
 export const FACTORY_CURSOR_STORAGE = "factoryCursor";
 export const MAX_UNLOCK_ATTEMPTS = 5;
 export const LOCKOUT_DURATION = 5 * 60 * 1000;
+export const MAX_PENDING_PER_ORIGIN = 5;
+export const MAX_PENDING_TOTAL = 20;
 
 export const PRIVILEGED_TYPES = new Set<MessageType>([
   "CREATE_WALLET",
@@ -210,6 +212,10 @@ export class Wallet {
   private approvalTimers: Set<ReturnType<typeof setTimeout>> = new Set();
   /** Serializes sign+submit so two transfers cannot take the same account nonce. */
   private submitQueue: Promise<void> = Promise.resolve();
+  /** Serializes password checks so concurrent attempts cannot race the lockout counter. */
+  private lockoutQueue: Promise<void> = Promise.resolve();
+  /** Serializes pending-approval snapshots so an older write cannot overwrite a newer one. */
+  private pendingPersistQueue: Promise<void> = Promise.resolve();
   /** Bumps on every accountsChanged broadcast so a late port snapshot cannot overwrite it. */
   private accountEpoch = 0;
   /** Next nonce to allocate per account when the chain has not caught up yet. */
@@ -518,6 +524,7 @@ export class Wallet {
         if (!this.unlockedWallet) {
           throw new Error("Wallet is locked");
         }
+        this.assertPendingCapacity(origin);
         const requestId = randomRequestId("conn");
         return this.waitForApproval(
           requestId,
@@ -574,6 +581,7 @@ export class Wallet {
         const coin = requireCoinHex(rawCoin);
         const to = requireAddress(rawTo);
         const amount = requirePositiveAmount(rawAmount);
+        this.assertPendingCapacity(origin);
         const requestId = randomRequestId("tx");
         return this.waitForApproval(
           requestId,
@@ -981,28 +989,41 @@ export class Wallet {
     if (typeof factoryCursor === "string" && /^(0|[1-9][0-9]*)$/.test(factoryCursor)) {
       this.factoryCursor = BigInt(factoryCursor);
     }
+    const now = this.host.now();
+    const timeoutMs = this.host.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS;
+    let prunedPending = false;
     if (Array.isArray(stored.pendingConnections)) {
       for (const item of stored.pendingConnections as StoredConnection[]) {
-        if (!item?.id || !item.origin) {
+        if (!item?.id || !item.origin || typeof item.timestamp !== "number" || !Number.isFinite(item.timestamp)) {
+          prunedPending = true;
           continue;
         }
         try {
           requireRequestId(item.id);
           requirePageOrigin(item.origin);
         } catch {
+          prunedPending = true;
           continue;
         }
-        this.pendingConnections.set(item.id, {
+        const remainingMs = timeoutMs - Math.max(0, now - item.timestamp);
+        if (remainingMs <= 0 || !this.hasPendingCapacity(item.origin)) {
+          prunedPending = true;
+          continue;
+        }
+        const request: PendingConnection = {
           origin: item.origin,
           timestamp: item.timestamp,
           windowId: item.windowId,
           resolve: () => undefined,
-        });
+        };
+        this.pendingConnections.set(item.id, request);
+        this.attachApprovalTimeout(item.id, this.pendingConnections, request, remainingMs);
       }
     }
     if (Array.isArray(stored.pendingTransactions)) {
       for (const item of stored.pendingTransactions as StoredTransaction[]) {
-        if (!item?.id) {
+        if (!item?.id || typeof item.timestamp !== "number" || !Number.isFinite(item.timestamp)) {
+          prunedPending = true;
           continue;
         }
         try {
@@ -1012,14 +1033,25 @@ export class Wallet {
           requireAddress(item.to);
           requireAmount(item.amount);
         } catch {
+          prunedPending = true;
           continue;
         }
-        this.pendingTransactions.set(item.id, {
+        const remainingMs = timeoutMs - Math.max(0, now - item.timestamp);
+        if (remainingMs <= 0 || !this.hasPendingCapacity(item.origin)) {
+          prunedPending = true;
+          continue;
+        }
+        const request: PendingTransaction = {
           ...item,
           submit: item.submit === true,
           resolve: () => undefined,
-        });
+        };
+        this.pendingTransactions.set(item.id, request);
+        this.attachApprovalTimeout(item.id, this.pendingTransactions, request, remainingMs);
       }
+    }
+    if (prunedPending) {
+      await this.persistPending();
     }
   }
 
@@ -1027,27 +1059,33 @@ export class Wallet {
     await this.host.storageSet({ connectedSites: Array.from(this.connectedSites) });
   }
 
-  private async persistPending(): Promise<void> {
-    const connections: StoredConnection[] = [];
-    for (const [id, request] of this.pendingConnections) {
-      connections.push({ id, origin: request.origin, timestamp: request.timestamp, windowId: request.windowId });
-    }
-    const transactions: StoredTransaction[] = [];
-    for (const request of this.pendingTransactions.values()) {
-      transactions.push({
-        id: request.id,
-        origin: request.origin,
-        nonce: request.nonce,
-        coin: request.coin,
-        from: request.from,
-        to: request.to,
-        amount: request.amount,
-        timestamp: request.timestamp,
-        submit: request.submit,
-        windowId: request.windowId,
+  private persistPending(): Promise<void> {
+    const write = this.pendingPersistQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const connections: StoredConnection[] = [];
+        for (const [id, request] of this.pendingConnections) {
+          connections.push({ id, origin: request.origin, timestamp: request.timestamp, windowId: request.windowId });
+        }
+        const transactions: StoredTransaction[] = [];
+        for (const request of this.pendingTransactions.values()) {
+          transactions.push({
+            id: request.id,
+            origin: request.origin,
+            nonce: request.nonce,
+            coin: request.coin,
+            from: request.from,
+            to: request.to,
+            amount: request.amount,
+            timestamp: request.timestamp,
+            submit: request.submit,
+            windowId: request.windowId,
+          });
+        }
+        await this.host.storageSet({ pendingConnections: connections, pendingTransactions: transactions });
       });
-    }
-    await this.host.storageSet({ pendingConnections: connections, pendingTransactions: transactions });
+    this.pendingPersistQueue = write;
+    return write;
   }
 
   private async getWalletState(): Promise<WalletState | null> {
@@ -1094,28 +1132,95 @@ export class Wallet {
 
   private async decryptWithLockout(wallet: WalletState, password: unknown): Promise<string> {
     const secret = requirePassword(password);
-    const now = this.host.now();
-    const attempts = await this.readLockout();
-    if (attempts.count >= MAX_UNLOCK_ATTEMPTS) {
-      const timeSinceLastAttempt = now - attempts.lastAttempt;
-      if (timeSinceLastAttempt < LOCKOUT_DURATION) {
-        const remainingMs = LOCKOUT_DURATION - timeSinceLastAttempt;
-        throw new Error(`Too many failed attempts. Try again in ${Math.ceil(remainingMs / 1000)}s`);
+    return this.withLockoutLock(async () => {
+      const now = this.host.now();
+      const attempts = await this.readLockout();
+      if (attempts.count >= MAX_UNLOCK_ATTEMPTS) {
+        const timeSinceLastAttempt = now - attempts.lastAttempt;
+        if (timeSinceLastAttempt < LOCKOUT_DURATION) {
+          const remainingMs = LOCKOUT_DURATION - timeSinceLastAttempt;
+          throw new Error(`Too many failed attempts. Try again in ${Math.ceil(remainingMs / 1000)}s`);
+        }
+        await this.writeLockout(null);
+        attempts.count = 0;
+        attempts.lastAttempt = 0;
       }
-      await this.writeLockout(null);
-      attempts.count = 0;
-      attempts.lastAttempt = 0;
-    }
+      try {
+        const privateKeyHex = await decryptPrivateKey(wallet.encrypted, wallet.salt, secret);
+        await this.writeLockout(null);
+        return privateKeyHex;
+      } catch (error) {
+        attempts.count += 1;
+        attempts.lastAttempt = now;
+        await this.writeLockout(attempts);
+        throw error;
+      }
+    });
+  }
+
+  private async withLockoutLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.lockoutQueue;
+    let release: () => void = () => undefined;
+    this.lockoutQueue = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
     try {
-      const privateKeyHex = await decryptPrivateKey(wallet.encrypted, wallet.salt, secret);
-      await this.writeLockout(null);
-      return privateKeyHex;
-    } catch (error) {
-      attempts.count += 1;
-      attempts.lastAttempt = now;
-      await this.writeLockout(attempts);
-      throw error;
+      return await fn();
+    } finally {
+      release();
     }
+  }
+
+  private pendingCountForOrigin(origin: string): number {
+    let count = 0;
+    for (const request of this.pendingConnections.values()) {
+      if (request.origin === origin) {
+        count += 1;
+      }
+    }
+    for (const request of this.pendingTransactions.values()) {
+      if (request.origin === origin) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private hasPendingCapacity(origin: string): boolean {
+    if (this.pendingConnections.size + this.pendingTransactions.size >= MAX_PENDING_TOTAL) {
+      return false;
+    }
+    return this.pendingCountForOrigin(origin) < MAX_PENDING_PER_ORIGIN;
+  }
+
+  private assertPendingCapacity(origin: string): void {
+    if (this.pendingConnections.size + this.pendingTransactions.size >= MAX_PENDING_TOTAL) {
+      throw new Error("Too many pending requests");
+    }
+    if (this.pendingCountForOrigin(origin) >= MAX_PENDING_PER_ORIGIN) {
+      throw new Error("Too many pending requests from this site");
+    }
+  }
+
+  private attachApprovalTimeout<T extends { resolve: (response: Response) => void }>(
+    requestId: string,
+    map: Map<string, T>,
+    request: T,
+    timeoutMs: number
+  ): void {
+    const timer = setTimeout(() => {
+      this.approvalTimers.delete(timer);
+      this.settlePending(map, requestId, { success: false, error: "Request timed out" });
+    }, timeoutMs);
+    this.approvalTimers.add(timer);
+
+    const originalResolve = request.resolve;
+    request.resolve = (response) => {
+      clearTimeout(timer);
+      this.approvalTimers.delete(timer);
+      originalResolve(response);
+    };
   }
 
   private async withBusy<T>(fn: () => Promise<T>): Promise<T> {
@@ -1165,18 +1270,12 @@ export class Wallet {
       map.set(requestId, request);
       void this.persistPending();
 
-      const timer = setTimeout(() => {
-        this.approvalTimers.delete(timer);
-        this.settlePending(map, requestId, { success: false, error: "Request timed out" });
-      }, this.host.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS);
-      this.approvalTimers.add(timer);
-
-      const originalResolve = request.resolve;
-      request.resolve = (response) => {
-        clearTimeout(timer);
-        this.approvalTimers.delete(timer);
-        originalResolve(response);
-      };
+      this.attachApprovalTimeout(
+        requestId,
+        map,
+        request,
+        this.host.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS
+      );
 
       this.host
         .openApproval(popupPath)
