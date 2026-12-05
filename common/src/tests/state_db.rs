@@ -1,10 +1,14 @@
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use commonware_codec::{Decode, Encode, RangeCfg};
 use commonware_cryptography::sha256;
-use commonware_storage::{merkle::Proof, mmr::Family};
 use commonware_cryptography::{Hasher, Sha256};
-use commonware_runtime::{deterministic, Runner as _};
+use commonware_macros::select;
+use commonware_runtime::{deterministic, Clock as _, Runner as _, Spawner as _, Supervisor as _};
+use commonware_storage::{merkle::Proof, mmr::Family};
 
 use crate::state_db::{
     max_state_proof_encode_size, verify_state_proof, verify_state_update, CommitState, Namespace,
@@ -334,6 +338,100 @@ fn state_commit_cancellation_during_flush_keeps_the_database() {
         assert_eq!(
             state.get(&next).await.expect("later read").as_deref(),
             Some(b"next".as_slice())
+        );
+    });
+}
+
+#[test]
+fn overlapping_reads_all_resume_after_cancelled_flush() {
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let mut state = QmdbState::init(context.child("state"), "state-flush-waiters")
+            .await
+            .expect("init state");
+        let key = Namespace::new(b"test-ns").key(0u8, b"flush-key");
+        state.set(key, b"pending".to_vec());
+        let (release, gate_waker) = state.flush_gate();
+        release.store(false, Ordering::Release);
+        let flush_installed = state.flush_installed_flag();
+
+        {
+            let mut commit_fut = Box::pin(state.commit());
+            poll_fn(|cx| match Pin::as_mut(&mut commit_fut).poll(cx) {
+                Poll::Ready(result) => {
+                    result.expect("commit finished before the consuming flush was cancellable");
+                    Poll::Ready(())
+                }
+                Poll::Pending => {
+                    if flush_installed.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+        }
+        assert!(flush_installed.load(Ordering::Acquire));
+
+        let state = Arc::new(state);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let missing_a = Namespace::new(b"test-ns").key(0u8, b"missing-a");
+        let missing_b = Namespace::new(b"test-ns").key(0u8, b"missing-b");
+        let read_a = context.child("read_a").spawn({
+            let state = Arc::clone(&state);
+            let entered = Arc::clone(&entered);
+            move |_| async move {
+                entered.fetch_add(1, Ordering::Release);
+                StateStore::get(&*state, &missing_a).await
+            }
+        });
+        let read_b = context.child("read_b").spawn({
+            let state = Arc::clone(&state);
+            let entered = Arc::clone(&entered);
+            move |_| async move {
+                entered.fetch_add(1, Ordering::Release);
+                StateStore::get(&*state, &missing_b).await
+            }
+        });
+
+        let mut armed = false;
+        for _ in 0..50 {
+            context.sleep(Duration::from_millis(1)).await;
+            if entered.load(Ordering::Acquire) == 2 && gate_waker.lock().is_some() {
+                // One more turn so the second reader can register on the shared flush.
+                context.sleep(Duration::from_millis(1)).await;
+                release.store(true, Ordering::Release);
+                if let Some(waker) = gate_waker.lock().take() {
+                    waker.wake();
+                }
+                armed = true;
+                break;
+            }
+        }
+        assert!(armed, "cancelled flush did not park for overlapping reads");
+
+        select! {
+            _ = async {
+                let a = read_a.await.expect("read a task");
+                let b = read_b.await.expect("read b task");
+                assert_eq!(a.expect("read a"), None);
+                assert_eq!(b.expect("read b"), None);
+            } => {},
+            _ = context.sleep(Duration::from_secs(5)) => {
+                panic!("concurrent reads hung on a shared flush");
+            }
+        }
+        assert!(!flush_installed.load(Ordering::Acquire));
+        assert_eq!(
+            StateStore::get(&*state, &key)
+                .await
+                .expect("committed read")
+                .as_deref(),
+            Some(b"pending".as_slice())
         );
     });
 }

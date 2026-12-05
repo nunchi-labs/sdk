@@ -10,14 +10,17 @@
 //! layer their own typed accessors on top (see `nunchi-coins`' `LedgerDB` for an example).
 
 use std::collections::BTreeMap;
-use std::future::{poll_fn, Future};
+#[cfg(test)]
+use std::future::poll_fn;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::Poll;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+#[cfg(test)]
+use std::task::{Poll, Waker};
 
 use bytes::BufMut;
 use commonware_codec::Buf;
@@ -55,6 +58,7 @@ use commonware_storage::{
     translator::TwoCap,
     Context,
 };
+use commonware_utils::futures::Shared as FlushShared;
 use commonware_utils::{sync::Mutex, NZUsize, NZU64};
 use thiserror::Error;
 
@@ -277,10 +281,22 @@ struct StateInner<E: Context> {
     /// because an in-flight `commit` future holds `&mut self`.
     #[cfg(test)]
     flush_installed: Arc<AtomicBool>,
+    /// Cleared by tests so the consuming flush parks after the cancellation point until the test
+    /// wakes it. Left set so a single reader can finish a cancelled commit.
+    #[cfg(test)]
+    release_flush: Arc<AtomicBool>,
+    /// Waker for the parked consuming flush. Waking it resumes every `drive_flush` waiter.
+    #[cfg(test)]
+    gate_waker: Arc<Mutex<Option<Waker>>>,
 }
 
+type FlushOutcome<E> = Arc<Mutex<Option<Result<QmdbBackend<E>, StateError>>>>;
+
 struct Flush<E: Context> {
-    fut: Pin<Box<dyn Future<Output = Result<QmdbBackend<E>, StateError>> + Send>>,
+    /// Clones of this future share one waker set, so every waiter resumes when the flush finishes.
+    done: FlushShared<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Database returned by the in-flight flush. Taken once, by the waiter that installs it.
+    outcome: FlushOutcome<E>,
     /// Writes moved out of the overlay for the in-flight batch. Restored if the flush fails.
     pending: BTreeMap<Digest, Option<Vec<u8>>>,
 }
@@ -352,6 +368,10 @@ impl<E: Context + Spawner> QmdbState<E> {
                 target,
                 #[cfg(test)]
                 flush_installed: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                release_flush: Arc::new(AtomicBool::new(true)),
+                #[cfg(test)]
+                gate_waker: Arc::new(Mutex::new(None)),
             }),
         })
     }
@@ -387,47 +407,64 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
         Arc::clone(&self.lock().flush_installed)
     }
 
+    /// Release flag and waker for the test park after a cancelled commit.
+    ///
+    /// The waker belongs to the shared flush, so waking it resumes every overlapping reader.
+    #[cfg(test)]
+    pub(crate) fn flush_gate(&self) -> (Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>) {
+        let inner = self.lock();
+        (
+            Arc::clone(&inner.release_flush),
+            Arc::clone(&inner.gate_waker),
+        )
+    }
+
     /// Finish a flush left on `self` when an earlier commit was cancelled.
     ///
-    /// The poll runs to completion inside this call. On success the database is installed before
-    /// the poll returns, so dropping the caller cannot drop the handle. On failure the database
-    /// implementation has already destroyed the handle; staged writes from that flush are put back.
-    fn drive_flush(&self) -> impl Future<Output = Result<Digest, StateError>> + Send + '_ {
-        poll_fn(|cx| {
-            let mut inner = self.lock();
-            let polled = inner
-                .flush
-                .as_mut()
-                .map(|flush| flush.fut.as_mut().poll(cx));
-            match polled {
-                None => Poll::Ready(Ok(inner.root)),
-                Some(Poll::Pending) => Poll::Pending,
-                Some(Poll::Ready(result)) => {
-                    let pending = inner
-                        .flush
-                        .take()
-                        .map(|flush| flush.pending)
-                        .unwrap_or_default();
-                    #[cfg(test)]
-                    inner.flush_installed.store(false, Ordering::Release);
-                    match result {
-                        Ok(db) => {
-                            inner.root = db.root();
-                            inner.bounds = db.bounds();
-                            inner.target = commonware_storage::qmdb::sync::Database::target(&db);
-                            inner.db = Some(Arc::new(db));
-                            Poll::Ready(Ok(inner.root))
-                        }
-                        Err(err) => {
-                            for (key, value) in pending {
-                                inner.overlay.entry(key).or_insert(value);
-                            }
-                            Poll::Ready(Err(err))
-                        }
-                    }
-                }
+    /// Callers clone one shared future. Its waker resumes every waiter, so a later read cannot
+    /// replace an earlier one's wake. On success the database is installed before this returns,
+    /// so dropping a caller cannot drop the handle. On failure the database implementation has
+    /// already destroyed the handle; staged writes from that flush are put back.
+    async fn drive_flush(&self) -> Result<Digest, StateError> {
+        let done = {
+            let inner = self.lock();
+            match inner.flush.as_ref() {
+                Some(flush) => flush.done.clone(),
+                None => return Ok(inner.root),
             }
-        })
+        };
+        done.await;
+        self.finish_flush()
+    }
+
+    /// Install the database from a flush that has finished, or observe that another waiter did.
+    fn finish_flush(&self) -> Result<Digest, StateError> {
+        let mut inner = self.lock();
+        let Some(flush) = inner.flush.take() else {
+            return Ok(inner.root);
+        };
+        #[cfg(test)]
+        inner.flush_installed.store(false, Ordering::Release);
+        let result = flush
+            .outcome
+            .lock()
+            .take()
+            .expect("flush completed without a result");
+        match result {
+            Ok(db) => {
+                inner.root = db.root();
+                inner.bounds = db.bounds();
+                inner.target = commonware_storage::qmdb::sync::Database::target(&db);
+                inner.db = Some(Arc::new(db));
+                Ok(inner.root)
+            }
+            Err(err) => {
+                for (key, value) in flush.pending {
+                    inner.overlay.entry(key).or_insert(value);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn install_flush<Fut>(
@@ -460,8 +497,19 @@ impl<E: Context + Spawner + 'static> QmdbState<E> {
                 pending.insert(key, value);
             }
         }
+        let outcome: FlushOutcome<E> = Arc::new(Mutex::new(None));
+        let outcome_fut = Arc::clone(&outcome);
+        let work = start(db);
+        let done = FlushShared::new({
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let result = work.await;
+                *outcome_fut.lock() = Some(result);
+            });
+            fut
+        });
         inner.flush = Some(Flush {
-            fut: Box::pin(start(db)),
+            done,
+            outcome,
             pending,
         });
         #[cfg(test)]
@@ -549,6 +597,10 @@ impl<E: Context + Spawner + 'static> CommitState for QmdbState<E> {
         // `apply_batch` and `commit` consume the database across an await. The future is stored on
         // `self` before this method awaits it, so cancelling `commit` does not drop the handle.
         // Overlay keys move with that future and are restored if the flush returns an error.
+        #[cfg(test)]
+        let release_flush = Arc::clone(&self.lock().release_flush);
+        #[cfg(test)]
+        let gate_waker = Arc::clone(&self.lock().gate_waker);
         self.install_flush(keys, |mut db| async move {
             // Park once so a test can drop `commit` after this future owns the database and
             // before `apply_batch`/`commit` run. Production polls straight into those calls.
@@ -561,6 +613,17 @@ impl<E: Context + Spawner + 'static> CommitState for QmdbState<E> {
                     } else {
                         parked = true;
                         cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                // With the release flag clear, park again until the test wakes `gate_waker`.
+                // That waker is the shared flush waker, so the wake reaches every reader.
+                poll_fn(|cx| {
+                    if release_flush.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        *gate_waker.lock() = Some(cx.waker().clone());
                         Poll::Pending
                     }
                 })
