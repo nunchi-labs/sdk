@@ -769,8 +769,15 @@ where
         Self { proof, block }
     }
 
-    pub fn verify(&self, scheme: &Scheme, strategy: &impl Strategy) -> bool {
-        self.proof.verify(&mut sys_rng(), scheme, strategy)
+    pub fn verify(&self, scheme: &Scheme, strategy: &impl Strategy) -> bool
+    where
+        Tx: EncodeSize + Write,
+    {
+        let header_digest = self.block.header.digest();
+        self.block.digest() == header_digest
+            && self.block.header.transaction_root == transaction_root(&self.block.transactions)
+            && self.proof.proposal.payload.block() == header_digest
+            && self.proof.verify(&mut sys_rng(), scheme, strategy)
     }
 }
 
@@ -835,8 +842,15 @@ where
         Self { proof, block }
     }
 
-    pub fn verify(&self, scheme: &Scheme, strategy: &impl Strategy) -> bool {
-        self.proof.verify(&mut sys_rng(), scheme, strategy)
+    pub fn verify(&self, scheme: &Scheme, strategy: &impl Strategy) -> bool
+    where
+        Tx: EncodeSize + Write,
+    {
+        let header_digest = self.block.header.digest();
+        self.block.digest() == header_digest
+            && self.block.header.transaction_root == transaction_root(&self.block.transactions)
+            && self.proof.proposal.payload.block() == header_digest
+            && self.proof.verify(&mut sys_rng(), scheme, strategy)
     }
 }
 

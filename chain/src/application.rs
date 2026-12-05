@@ -26,7 +26,7 @@ use std::{
     future::Future,
     marker::PhantomData,
     num::{NonZeroU64, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 use tracing::{debug, error};
@@ -42,6 +42,10 @@ pub type SharedAppliedHeight = Arc<AsyncMutex<Height>>;
 
 /// Fixed consensus cutoff for block timestamps: 2200-01-01T00:00:00Z.
 const MAX_BLOCK_TIMESTAMP_MS: u64 = 7_258_118_400_000;
+
+/// Default maximum distance ahead of local clock a candidate block timestamp may sit
+/// before verification rejects it immediately without sleeping.
+pub const DEFAULT_MAX_FUTURE_TIMESTAMP_DRIFT_MS: u64 = 60_000;
 
 /// Configuration for an application with explicit consensus and event reporting.
 pub struct ApplicationConfig<Tx, Ext, Events>
@@ -73,6 +77,7 @@ where
     submitter: MempoolHandle<R::Transaction>,
     max_block_transactions: usize,
     min_block_interval_ms: NonZeroU64,
+    max_future_timestamp_drift_ms: u64,
     dkg: Option<DkgMailbox<R::Transaction, Ext>>,
     dkg_state: Option<DkgState>,
     consensus: Ext,
@@ -81,8 +86,8 @@ where
     genesis_state: StateCommitment,
     genesis_payload: sha256::Digest,
     genesis_parent: BlockCommitment<R::Transaction, Ext>,
-    metrics: Option<ApplicationMetrics>,
-    strategy: Option<Rayon>,
+    metrics: Arc<OnceLock<ApplicationMetrics>>,
+    strategy: Arc<OnceLock<Rayon>>,
     _runtime: PhantomData<R>,
 }
 
@@ -164,6 +169,11 @@ where
         self
     }
 
+    pub fn with_max_future_timestamp_drift_ms(mut self, max_drift_ms: u64) -> Self {
+        self.max_future_timestamp_drift_ms = max_drift_ms;
+        self
+    }
+
     pub fn with_consensus_and_events(
         config: ApplicationConfig<R::Transaction, Ext, Events>,
         dkg: Option<DkgMailbox<R::Transaction, Ext>>,
@@ -184,6 +194,7 @@ where
             submitter,
             max_block_transactions,
             min_block_interval_ms,
+            max_future_timestamp_drift_ms: DEFAULT_MAX_FUTURE_TIMESTAMP_DRIFT_MS,
             dkg,
             dkg_state: None,
             consensus,
@@ -192,37 +203,36 @@ where
             genesis_state,
             genesis_payload,
             genesis_parent,
-            metrics: None,
-            strategy: None,
+            metrics: Arc::new(OnceLock::new()),
+            strategy: Arc::new(OnceLock::new()),
             _runtime: PhantomData,
         }
     }
 
-    fn metrics<E: Metrics>(&mut self, context: &E) -> ApplicationMetrics {
-        if self.metrics.is_none() {
-            self.metrics = Some(ApplicationMetrics::register(context));
-        }
+    fn metrics<E: Metrics>(&self, context: &E) -> ApplicationMetrics {
         self.metrics
-            .as_ref()
-            .expect("application metrics initialized")
+            .get_or_init(|| ApplicationMetrics::register(context))
             .clone()
     }
 
     /// Thread pool strategy for CPU-heavy per-transaction work, created
-    /// lazily on first use. A plain rayon pool (rather than one placed on
-    /// runtime-spawned threads) keeps multiple in-process nodes from
-    /// contending over rayon's thread-local registry.
-    fn strategy(&mut self) -> Rayon {
-        if self.strategy.is_none() {
-            let concurrency = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-            self.strategy = Some(
-                Rayon::new(ThreadPoolBuilder::new(concurrency))
-                    .expect("failed to create application thread pool"),
-            );
-        }
+    /// lazily on first use and shared across clones of this application.
+    /// A plain rayon pool (rather than one placed on runtime-spawned
+    /// threads) keeps multiple in-process nodes from contending over
+    /// rayon's thread-local registry.
+    fn strategy(&self) -> Rayon {
         self.strategy
+            .get_or_init(|| {
+                let concurrency = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+                Rayon::new(ThreadPoolBuilder::new(concurrency))
+                    .expect("failed to create application thread pool")
+            })
             .clone()
-            .expect("application strategy initialized")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_initialized_strategy_and_metrics(&self) -> bool {
+        self.strategy.get().is_some() && self.metrics.get().is_some()
     }
 
     fn transaction_limit(&self) -> usize {
@@ -543,7 +553,12 @@ where
         let Some(minimum) = self.minimum_timestamp(parent) else {
             return false;
         };
-        if block.header.timestamp < minimum || block.header.timestamp > MAX_BLOCK_TIMESTAMP_MS {
+        let max_allowed = runtime_context
+            .current()
+            .epoch_millis()
+            .saturating_add(self.max_future_timestamp_drift_ms)
+            .min(MAX_BLOCK_TIMESTAMP_MS);
+        if block.header.timestamp < minimum || block.header.timestamp > max_allowed {
             return false;
         }
 
@@ -962,7 +977,7 @@ where
         let mut lane_nonces: HashMap<<R::Transaction as PoolTransaction>::NonceKey, u64> =
             HashMap::new();
         for transaction in &block.transactions {
-            let next = transaction.nonce() + 1;
+            let next = transaction.nonce().saturating_add(1);
             lane_nonces
                 .entry(transaction.nonce_key())
                 .and_modify(|nonce| *nonce = (*nonce).max(next))
