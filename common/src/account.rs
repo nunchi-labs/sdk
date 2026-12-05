@@ -50,14 +50,24 @@ impl Address {
     }
 
     /// Decode a Nunchi Bech32 address.
+    ///
+    /// Accepts only canonical BIP-173 Bech32 checksums with zero trailing padding bits.
+    /// An all-uppercase string is the same address as its lowercase form. Mixed case is rejected.
     pub fn from_bech32(value: &str) -> Result<Self, Bech32Error> {
-        let (hrp, bytes) = bech32::decode(value).map_err(Bech32Error::Decode)?;
-        if hrp.as_str() != ADDRESS_HRP {
+        let checked = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(value)
+            .map_err(Bech32Error::Decode)?;
+        // `CheckedHrpstring` keeps the caller's HRP casing and rejects mixed-case strings.
+        // BIP-173 treats an all-uppercase address as equivalent to lowercase.
+        if !checked.hrp().as_str().eq_ignore_ascii_case(ADDRESS_HRP) {
             return Err(Bech32Error::WrongHrp {
                 expected: ADDRESS_HRP,
-                actual: hrp.to_string(),
+                actual: checked.hrp().to_string(),
             });
         }
+        checked
+            .validate_segwit_padding()
+            .map_err(Bech32Error::Padding)?;
+        let bytes: Vec<u8> = checked.byte_iter().collect();
         if bytes.len() != Self::SIZE {
             return Err(Bech32Error::WrongLength {
                 expected: Self::SIZE,
@@ -118,7 +128,9 @@ impl FixedSize for Address {
 #[derive(Debug, Error)]
 pub enum Bech32Error {
     #[error("invalid bech32 address: {0}")]
-    Decode(#[from] bech32::DecodeError),
+    Decode(#[from] bech32::primitives::decode::CheckedHrpstringError),
+    #[error("invalid bech32 padding: {0}")]
+    Padding(#[from] bech32::primitives::decode::PaddingError),
     #[error("invalid address HRP: expected {expected}, got {actual}")]
     WrongHrp {
         expected: &'static str,

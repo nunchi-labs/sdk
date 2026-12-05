@@ -84,6 +84,26 @@ fn display_and_fromstr_use_bech32_address_encoding() {
 }
 
 #[test]
+fn bech32_address_accepts_uppercase_and_rejects_mixed_case() {
+    let signer = PrivateKey::ed25519_from_seed(1).public_key();
+    let address = Address::external(&signer);
+    let encoded = address.to_bech32();
+
+    assert_eq!(
+        Address::from_bech32(&encoded.to_ascii_uppercase()).unwrap(),
+        address
+    );
+
+    let mut mixed = encoded.into_bytes();
+    mixed[0] = mixed[0].to_ascii_uppercase();
+    let mixed = String::from_utf8(mixed).unwrap();
+    assert!(matches!(
+        Address::from_bech32(&mixed),
+        Err(Bech32Error::Decode(_))
+    ));
+}
+
+#[test]
 fn bech32_address_rejects_wrong_hrp() {
     let signer = PrivateKey::ed25519_from_seed(1).public_key();
     let address = Address::external(&signer);
@@ -129,5 +149,35 @@ fn bech32_address_rejects_empty_string() {
     assert!(matches!(
         Address::from_bech32(""),
         Err(Bech32Error::Decode(_))
+    ));
+}
+
+#[test]
+fn bech32_address_rejects_bech32m_and_non_zero_padding() {
+    use bech32::{ByteIterExt, Fe32, Fe32IterExt};
+
+    let signer = PrivateKey::ed25519_from_seed(7).public_key();
+    let address = Address::external(&signer);
+    let hrp = bech32::Hrp::parse(ADDRESS_HRP).unwrap();
+
+    // Bech32m checksum must be rejected.
+    let bech32m = bech32::encode::<bech32::Bech32m>(hrp, address.encode().as_ref()).unwrap();
+    assert!(matches!(
+        Address::from_bech32(&bech32m),
+        Err(Bech32Error::Decode(_))
+    ));
+
+    // Non-zero trailing 4-bit padding with a valid Bech32 checksum must be rejected.
+    let mut fes: Vec<Fe32> = address.encode().iter().copied().bytes_to_fes().collect();
+    let last = fes.last_mut().expect("non-empty fe32 payload");
+    *last = Fe32::try_from(last.to_u8() | 1).unwrap();
+    let non_canonical: String = fes
+        .into_iter()
+        .with_checksum::<bech32::Bech32>(&hrp)
+        .chars()
+        .collect();
+    assert!(matches!(
+        Address::from_bech32(&non_canonical),
+        Err(Bech32Error::Padding(_))
     ));
 }

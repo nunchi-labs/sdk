@@ -9,9 +9,18 @@
 //! Modules never touch the raw backend directly. They program against the [`StateDb`] trait and
 //! layer their own typed accessors on top (see `nunchi-coins`' `LedgerDB` for an example).
 
-use std::future::Future;
-use std::num::NonZeroU64;
 use std::collections::BTreeMap;
+use std::future::Future;
+#[cfg(test)]
+use std::future::poll_fn;
+use std::num::NonZeroU64;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+#[cfg(test)]
+use std::task::Poll;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::BufMut;
 use commonware_codec::Buf;
@@ -49,7 +58,8 @@ use commonware_storage::{
     translator::TwoCap,
     Context,
 };
-use commonware_utils::{NZUsize, NZU64};
+use commonware_utils::{sync::Mutex, NZUsize, NZU64};
+use futures::future::FutureExt;
 use thiserror::Error;
 
 /// Maximum encoded value accepted by the shared state database and peer state sync.
@@ -87,7 +97,7 @@ pub const fn max_state_proof_encode_size(
 }
 
 /// Errors surfaced by the shared state backend.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum StateError {
     /// A failure originating from the underlying authenticated storage.
     #[error("state backend error: {0}")]
@@ -251,9 +261,72 @@ fn validate_state_values<'a>(
 ///
 /// One instance is shared by every module in a node; namespacing keeps their data disjoint.
 pub struct QmdbState<E: Context> {
-    db: Option<QmdbBackend<E>>,
+    inner: Arc<Mutex<StateInner<E>>>,
+}
+
+/// Database handle plus the writes staged on top of it.
+///
+/// `apply_batch` and `commit` consume the database and return it only when they finish. Those
+/// futures stay in [`Flush`] until they complete, so cancelling [`CommitState::commit`] does not
+/// drop the only handle. A storage error inside the database still destroys the handle; staged
+/// writes from that flush are put back.
+struct StateInner<E: Context> {
+    db: Option<Arc<QmdbBackend<E>>>,
+    flush: Option<Flush>,
     overlay: BTreeMap<Digest, Option<Vec<u8>>>,
     root: Digest,
+    bounds: Range<Location<Family>>,
+    target: Target<Family, Digest>,
+    /// Set while a consuming flush owns the database. Tests wait on this without borrowing `self`,
+    /// because an in-flight `commit` future holds `&mut self`.
+    #[cfg(test)]
+    flush_installed: Arc<AtomicBool>,
+    /// Readers currently awaiting the in-flight flush.
+    #[cfg(test)]
+    flush_waiters: Arc<AtomicUsize>,
+    /// The flush stays parked until at least this many readers are waiting.
+    #[cfg(test)]
+    release_after: Arc<AtomicUsize>,
+}
+
+/// One in-flight `apply_batch`/`commit`.
+///
+/// Every reader awaits the same shared future, so the database wakes all of them when the flush
+/// finishes. The future holds a weak pointer back to this state and installs the database itself.
+type SharedFlush =
+    futures::future::Shared<Pin<Box<dyn Future<Output = Result<Digest, StateError>> + Send>>>;
+
+struct Flush {
+    shared: SharedFlush,
+    /// Writes moved out of the overlay for the in-flight batch. Restored if the flush fails.
+    pending: BTreeMap<Digest, Option<Vec<u8>>>,
+}
+
+fn unavailable() -> StateError {
+    StateError::Backend("state db unavailable after failed commit".into())
+}
+
+/// Counts a `drive_flush` caller until that caller is dropped or finishes.
+#[cfg(test)]
+struct FlushWaiter {
+    count: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl FlushWaiter {
+    fn enter(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self {
+            count: Arc::clone(count),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FlushWaiter {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<E: Context + Spawner> QmdbState<E> {
@@ -307,16 +380,32 @@ impl<E: Context + Spawner> QmdbState<E> {
             .await
             .map_err(backend_err)?;
         let root = db.root();
+        let bounds = db.bounds();
+        let target = commonware_storage::qmdb::sync::Database::target(&db);
         Ok(Self {
-            db: Some(db),
-            overlay: BTreeMap::new(),
-            root,
+            inner: Arc::new(Mutex::new(StateInner {
+                db: Some(Arc::new(db)),
+                flush: None,
+                overlay: BTreeMap::new(),
+                root,
+                bounds,
+                target,
+                #[cfg(test)]
+                flush_installed: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                flush_waiters: Arc::new(AtomicUsize::new(0)),
+                #[cfg(test)]
+                release_after: Arc::new(AtomicUsize::new(1)),
+            })),
         })
     }
 
     /// Return the committed sync target for the underlying authenticated database.
+    ///
+    /// While a flush has the handle checked out, this is the target from the last installed
+    /// database. The flush keeps that handle alive, so a later call observes the committed target.
     pub fn sync_target(&self) -> Target<Family, Digest> {
-        commonware_storage::qmdb::sync::Database::target(self.db())
+        self.lock().target.clone()
     }
 
     /// Sync target of a database that holds only the initial commit.
@@ -326,81 +415,247 @@ impl<E: Context + Spawner> QmdbState<E> {
     pub fn empty_sync_target() -> Target<Family, Digest> {
         <QmdbBackend<E> as commonware_storage::qmdb::sync::Database>::initial_target()
     }
-}
 
-impl<E: Context> QmdbState<E> {
-    fn db(&self) -> &QmdbBackend<E> {
-        self.db.as_ref().expect("state db")
+    fn lock(&self) -> commonware_utils::sync::MutexGuard<'_, StateInner<E>> {
+        self.inner.lock()
     }
 }
 
-impl<E: Context + Spawner> StateStore for QmdbState<E> {
-    async fn get(&self, key: &Digest) -> Result<Option<Vec<u8>>, StateError> {
-        if let Some(staged) = self.overlay.get(key) {
-            return Ok(staged.clone());
+impl<E: Context + Spawner + 'static> QmdbState<E> {
+    fn db_arc(&self) -> Result<Arc<QmdbBackend<E>>, StateError> {
+        self.lock().db.clone().ok_or_else(unavailable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_installed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.lock().flush_installed)
+    }
+
+    /// Keep an in-flight test flush parked until `waiters` readers are blocked on it.
+    #[cfg(test)]
+    pub(crate) fn set_flush_release_after(&self, waiters: usize) {
+        self.lock().release_after.store(waiters, Ordering::Release);
+    }
+
+    /// Finish a flush left on `self` when an earlier commit was cancelled.
+    ///
+    /// Callers clone one shared future and await it. The future installs the database before it
+    /// resolves, and every clone receives that result, so dropping one reader cannot drop the
+    /// handle or strand the others. On failure the database implementation has already destroyed
+    /// the handle; staged writes from that flush are put back.
+    fn drive_flush(&self) -> impl Future<Output = Result<Digest, StateError>> + Send + '_ {
+        let shared = self.lock().flush.as_ref().map(|flush| flush.shared.clone());
+        #[cfg(test)]
+        let flush_waiter = shared
+            .is_some()
+            .then(|| FlushWaiter::enter(&self.lock().flush_waiters));
+        async move {
+            #[cfg(test)]
+            let _flush_waiter = flush_waiter;
+            if let Some(shared) = shared {
+                return shared.await;
+            }
+            let inner = self.lock();
+            if inner.db.is_some() {
+                Ok(inner.root)
+            } else {
+                Err(unavailable())
+            }
         }
-        self.db().get(key).await.map_err(backend_err)
+    }
+
+    fn install_flush<Fut>(
+        &self,
+        keys: Vec<Digest>,
+        start: impl FnOnce(QmdbBackend<E>) -> Fut + Send + 'static,
+    ) -> Result<(), StateError>
+    where
+        Fut: Future<Output = Result<QmdbBackend<E>, StateError>> + Send + 'static,
+    {
+        let state = Arc::downgrade(&self.inner);
+        let mut inner = self.lock();
+        if inner.flush.is_some() {
+            return Err(StateError::Backend(
+                "state db flush already in progress".into(),
+            ));
+        }
+        let Some(db) = inner.db.take() else {
+            return Err(unavailable());
+        };
+        let db = match Arc::try_unwrap(db) {
+            Ok(db) => db,
+            Err(db) => {
+                inner.db = Some(db);
+                return Err(StateError::Backend("state db is still borrowed".into()));
+            }
+        };
+        let mut pending = BTreeMap::new();
+        for key in keys {
+            if let Some(value) = inner.overlay.remove(&key) {
+                pending.insert(key, value);
+            }
+        }
+        #[cfg(test)]
+        let flush_waiters = Arc::clone(&inner.flush_waiters);
+        #[cfg(test)]
+        let release_after = Arc::clone(&inner.release_after);
+        let shared = async move {
+            // Park once so a test can drop `commit` after this future owns the database and
+            // before `apply_batch`/`commit` run. Later polls stay pending until enough readers
+            // are waiting, which is what lets a test observe two of them blocked together.
+            // Production builds skip both gates.
+            #[cfg(test)]
+            {
+                let mut parked = false;
+                poll_fn(|cx| {
+                    if !parked {
+                        parked = true;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    if flush_waiters.load(Ordering::Acquire) < release_after.load(Ordering::Acquire)
+                    {
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            let committed = start(db).await;
+            // The state can be gone if every owner dropped it while this flush was running.
+            let Some(state) = state.upgrade() else {
+                return match committed {
+                    Ok(db) => Ok(db.root()),
+                    Err(err) => Err(err),
+                };
+            };
+            let mut inner = state.lock();
+            let pending = inner
+                .flush
+                .as_mut()
+                .map(|flush| std::mem::take(&mut flush.pending))
+                .unwrap_or_default();
+            let result = match committed {
+                Ok(db) => {
+                    inner.root = db.root();
+                    inner.bounds = db.bounds();
+                    inner.target = commonware_storage::qmdb::sync::Database::target(&db);
+                    inner.db = Some(Arc::new(db));
+                    Ok(inner.root)
+                }
+                Err(err) => {
+                    for (key, value) in pending {
+                        inner.overlay.entry(key).or_insert(value);
+                    }
+                    Err(err)
+                }
+            };
+            #[cfg(test)]
+            inner.flush_installed.store(false, Ordering::Release);
+            // Waiters still hold their own clones, so clearing this copy does not drop the
+            // future that is running.
+            inner.flush = None;
+            result
+        }
+        .boxed()
+        .shared();
+        inner.flush = Some(Flush { shared, pending });
+        #[cfg(test)]
+        inner.flush_installed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl<E: Context + Spawner + 'static> StateStore for QmdbState<E> {
+    async fn get(&self, key: &Digest) -> Result<Option<Vec<u8>>, StateError> {
+        let staged = {
+            let inner = self.lock();
+            inner.overlay.get(key).cloned().or_else(|| {
+                inner
+                    .flush
+                    .as_ref()
+                    .and_then(|flush| flush.pending.get(key).cloned())
+            })
+        };
+        if let Some(value) = staged {
+            return Ok(value);
+        }
+        self.drive_flush().await?;
+        let db = self.db_arc()?;
+        db.get(key).await.map_err(backend_err)
     }
 
     fn set(&mut self, key: Digest, value: Vec<u8>) {
-        self.overlay.insert(key, Some(value));
+        self.lock().overlay.insert(key, Some(value));
     }
 
     fn remove(&mut self, key: Digest) {
-        self.overlay.insert(key, None);
+        self.lock().overlay.insert(key, None);
     }
 }
 
-impl<E: Context + Spawner> CommitState for QmdbState<E> {
+impl<E: Context + Spawner + 'static> CommitState for QmdbState<E> {
     async fn commit(&mut self) -> Result<Digest, StateError> {
-        // Reject oversized values before taking the database. `take` leaves `self.db` empty, so a
-        // later `?` would drop the only handle and the next read would panic.
-        validate_state_values(self.overlay.values())?;
-        let mut db = self.db.take().expect("state db");
-        if !self.overlay.is_empty() {
-            // Stage the write-set keys so merkleize reuses locations resolved at read time
-            // instead of re-probing the index for each mutation.
-            let overlay = std::mem::take(&mut self.overlay);
-            let keys: Vec<Digest> = overlay.keys().copied().collect();
-            let key_refs: Vec<&Digest> = keys.iter().collect();
-            let staged = match db.new_batch().stage(&key_refs, &db).await {
-                Ok((staged, _values)) => staged,
-                Err(err) => {
-                    self.overlay = overlay;
-                    self.db = Some(db);
-                    return Err(backend_err(err));
-                }
+        // Finish a flush left behind by a cancelled commit before staging new writes.
+        self.drive_flush().await?;
+
+        // Reject oversized values and merkleize while the database stays installed, so errors or
+        // cancellation during `stage`/`merkleize` leave both the handle and staged writes intact.
+        let prepared = {
+            let inner = self.lock();
+            validate_state_values(inner.overlay.values())?;
+            if inner.overlay.is_empty() {
+                None
+            } else {
+                let keys: Vec<Digest> = inner.overlay.keys().copied().collect();
+                let slots: Vec<_> = keys
+                    .iter()
+                    .map(|key| match inner.overlay[key].clone() {
+                        Some(value) => Slot::Put(value),
+                        None => Slot::Delete,
+                    })
+                    .collect();
+                Some((keys, slots))
+            }
+        };
+        let (keys, batch) = if let Some((keys, slots)) = prepared {
+            let batch = {
+                let db = self.db_arc()?;
+                let key_refs: Vec<&Digest> = keys.iter().collect();
+                let (staged, _values) = db
+                    .new_batch()
+                    .stage(&key_refs, db.as_ref())
+                    .await
+                    .map_err(backend_err)?;
+                // `merkleize` advances the floor with `floor::Proportional`, the policy this
+                // commit used before the argument moved out of the call.
+                let batch = staged
+                    .merkleize(slots, Vec::new(), db.as_ref())
+                    .await
+                    .map_err(backend_err)?;
+                // `apply_batch` runs this check again but consumes the database when it fails.
+                db.validate_batch(&batch).map_err(backend_err)?;
+                batch
             };
-            let slots = keys
-                .iter()
-                .map(|key| match overlay[key].clone() {
-                    Some(value) => Slot::Put(value),
-                    None => Slot::Delete,
-                })
-                .collect();
-            // `merkleize` advances the floor with `floor::Proportional`, the policy this
-            // commit used before the argument moved out of the call.
-            let merkleized = match staged.merkleize(slots, Vec::new(), &db).await {
-                Ok(merkleized) => merkleized,
-                Err(err) => {
-                    self.overlay = overlay;
-                    self.db = Some(db);
-                    return Err(backend_err(err));
-                }
-            };
-            db = db
-                .apply_batch(merkleized)
-                .await
-                .map_err(backend_err)?;
-        }
-        db = db.commit().await.map_err(backend_err)?;
-        self.root = db.root();
-        self.db = Some(db);
-        Ok(self.root)
+            (keys, Some(batch))
+        } else {
+            (Vec::new(), None)
+        };
+
+        // `apply_batch` and `commit` consume the database across an await. The future is stored on
+        // `self` before this method awaits it, so cancelling `commit` does not drop the handle.
+        // Overlay keys move with that future and are restored if the flush returns an error.
+        self.install_flush(keys, |mut db| async move {
+            if let Some(batch) = batch {
+                db = db.apply_batch(batch).await.map_err(backend_err)?;
+            }
+            db.commit().await.map_err(backend_err)
+        })?;
+        self.drive_flush().await
     }
 
     fn root(&self) -> Digest {
-        self.root
+        self.lock().root
     }
 }
 
@@ -439,10 +694,13 @@ impl StateProof {
     }
 }
 
-impl<E: Context + Spawner> QmdbState<E> {
+impl<E: Context + Spawner + 'static> QmdbState<E> {
     /// The active operation range in the committed authenticated log.
-    pub fn operation_bounds(&self) -> std::ops::Range<Location<Family>> {
-        self.db().bounds()
+    ///
+    /// While a flush has the handle checked out, this is the range from the last installed
+    /// database. The flush keeps that handle alive, so a later call observes the committed range.
+    pub fn operation_bounds(&self) -> Range<Location<Family>> {
+        self.lock().bounds.clone()
     }
 
     /// Generate an inclusion proof for up to `max_ops` operations starting at `start`, verifiable
@@ -452,7 +710,9 @@ impl<E: Context + Spawner> QmdbState<E> {
         start: Location<Family>,
         max_ops: NonZeroU64,
     ) -> Result<StateProof, StateError> {
-        let (proof, operations) = self.db().proof(start, max_ops).await.map_err(backend_err)?;
+        self.drive_flush().await?;
+        let db = self.db_arc()?;
+        let (proof, operations) = db.proof(start, max_ops).await.map_err(backend_err)?;
         Ok(StateProof {
             proof,
             start,
@@ -474,8 +734,9 @@ impl<E: Context + Spawner> QmdbState<E> {
         start: Location<Family>,
         max_ops: NonZeroU64,
     ) -> Result<StateProof, StateError> {
-        let (proof, operations) = self
-            .db()
+        self.drive_flush().await?;
+        let db = self.db_arc()?;
+        let (proof, operations) = db
             .historical_proof(historical_size, start, max_ops)
             .await
             .map_err(backend_err)?;
