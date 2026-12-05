@@ -2579,6 +2579,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "futures",
  "nunchi-crypto",
  "thiserror",
 ]
