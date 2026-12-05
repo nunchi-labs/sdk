@@ -154,10 +154,7 @@ impl VerifierState {
         if epoch < self.latest_epoch {
             return Ok(false);
         }
-        // Replaying the already-installed output at the same or a newer epoch is a
-        // no-op: do not advance `latest_epoch` or overwrite persisted state so a
-        // replayed output cannot lock out a genuinely reshared output for that epoch.
-        if self.output.as_ref() == Some(&output) {
+        if epoch == self.latest_epoch && self.output.as_ref() == Some(&output) {
             return Ok(false);
         }
         if epoch == self.latest_epoch && self.output.is_some() {
@@ -1249,56 +1246,41 @@ mod tests {
     }
 
     #[test]
-    fn replaying_previous_dkg_output_cannot_lock_out_honest_next_epoch_output() {
+    fn carried_forward_dkg_output_advances_observed_epoch_and_rejects_conflicts() {
         let path =
-            std::env::temp_dir().join(format!("coins-indexer-dkg-replay-{}", std::process::id()));
+            std::env::temp_dir().join(format!("coins-indexer-dkg-carry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         let output0 = output_with_players(40, 100);
-        let output1 = output_with_players(40, 200);
-        let output_conflict = output_with_players(40, 300);
-        assert_eq!(output0.public().public(), output1.public().public());
-        assert_ne!(output0, output1);
-        assert_ne!(output1, output_conflict);
+        let output_conflict = output_with_players(40, 200);
+        assert_eq!(output0.public().public(), output_conflict.public().public());
+        assert_ne!(output0, output_conflict);
 
         let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4))
             .with_dkg_output_state_dir(path.clone());
         indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
 
-        // Replaying the epoch-0 output at observed epoch 1 must be a no-op:
-        // it neither latches `latest_epoch` nor writes a replayed epoch to disk.
+        // After a failed DKG transition, validators upload the carried-forward
+        // output at the new observed epoch; it must advance `latest_epoch` and persist.
         indexer
             .submit_dkg_output(Epoch::new(1), output0.clone())
             .unwrap();
         assert_eq!(
             indexer.store.read().unwrap().verifier.latest_epoch,
-            Epoch::zero()
-        );
-        assert!(load_dkg_output(&path, NZU32!(4)).unwrap().is_none());
-
-        // Simulate a restart from disk; the honest distinct epoch-1 output must still install.
-        let restarted =
-            Indexer::new_from_output(output0, NZU32!(4)).with_dkg_output_state_dir(path.clone());
-        restarted.store.write().unwrap().max_observed_epoch = Epoch::new(1);
-        restarted
-            .submit_dkg_output(Epoch::new(1), output1.clone())
-            .unwrap();
-        assert_eq!(
-            restarted.store.read().unwrap().verifier.latest_epoch,
             Epoch::new(1)
-        );
-        assert_eq!(
-            restarted.store.read().unwrap().verifier.output.as_ref(),
-            Some(&output1)
         );
         let (persisted_epoch, persisted_output) = load_dkg_output(&path, NZU32!(4))
             .unwrap()
-            .expect("honest epoch-1 checkpoint persisted");
+            .expect("carried-forward epoch-1 checkpoint persisted");
         assert_eq!(persisted_epoch, Epoch::new(1));
-        assert_eq!(persisted_output, output1);
+        assert_eq!(persisted_output, output0);
 
-        // Once a distinct output is installed for epoch 1, conflicting outputs fail.
+        // Re-uploading the same carried-forward output at epoch 1 is idempotent,
+        // while a conflicting output for epoch 1 is rejected.
+        indexer
+            .submit_dkg_output(Epoch::new(1), output0.clone())
+            .unwrap();
         assert_eq!(
-            restarted.submit_dkg_output(Epoch::new(1), output_conflict),
+            indexer.submit_dkg_output(Epoch::new(1), output_conflict),
             Err("conflicting DKG output for current epoch")
         );
         let _ = fs::remove_dir_all(path);
