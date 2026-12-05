@@ -153,6 +153,8 @@ pub enum Error {
     TrailingBytes,
     #[error("missing epoch state for key: {0}")]
     MissingEpochState(u64),
+    #[error("DKG storage handle closed after a previous I/O error")]
+    StorageClosed,
 }
 
 /// Epoch-level DKG state persisted across restarts.
@@ -208,6 +210,9 @@ enum Event<V: Variant, P: PublicKey> {
     Ack(P, PlayerAck<P>),
     /// A finalized dealer log.
     Log(P, DealerLog<V, P>),
+    /// Our own signed dealer log persisted on finalize so a crash before block
+    /// inclusion cannot sign a conflicting log after replaying late acks.
+    DealerFinalized(SignedDealerLog<V, P>),
 }
 
 impl<V: Variant, P: PublicKey> EncodeSize for Event<V, P> {
@@ -216,6 +221,7 @@ impl<V: Variant, P: PublicKey> EncodeSize for Event<V, P> {
             Self::Dealing(x0, x1, x2) => x0.encode_size() + x1.encode_size() + x2.encode_size(),
             Self::Ack(x0, x1) => x0.encode_size() + x1.encode_size(),
             Self::Log(x0, x1) => x0.encode_size() + x1.encode_size(),
+            Self::DealerFinalized(x0) => x0.encode_size(),
         }
     }
 }
@@ -239,6 +245,10 @@ impl<V: Variant, P: PublicKey> Write for Event<V, P> {
                 x0.write(buf);
                 x1.write(buf);
             }
+            Self::DealerFinalized(x0) => {
+                3u8.write(buf);
+                x0.write(buf);
+            }
         }
     }
 }
@@ -256,6 +266,7 @@ impl<V: Variant, P: PublicKey> Read for Event<V, P> {
             )),
             1 => Ok(Self::Ack(ReadExt::read(buf)?, ReadExt::read(buf)?)),
             2 => Ok(Self::Log(ReadExt::read(buf)?, Read::read_cfg(buf, cfg)?)),
+            3 => Ok(Self::DealerFinalized(Read::read_cfg(buf, cfg)?)),
             other => Err(commonware_codec::Error::InvalidEnum(other)),
         }
     }
@@ -266,6 +277,7 @@ struct EpochCache<V: Variant, P: PublicKey> {
     dealings: BTreeMap<P, (DealerPubMsg<V>, DealerPrivMsg)>,
     acks: BTreeMap<P, PlayerAck<P>>,
     logs: BTreeMap<P, DealerLog<V, P>>,
+    finalized_log: Option<SignedDealerLog<V, P>>,
 }
 
 impl<V: Variant, P: PublicKey> Default for EpochCache<V, P> {
@@ -274,6 +286,7 @@ impl<V: Variant, P: PublicKey> Default for EpochCache<V, P> {
             dealings: BTreeMap::new(),
             acks: BTreeMap::new(),
             logs: BTreeMap::new(),
+            finalized_log: None,
         }
     }
 }
@@ -399,6 +412,9 @@ where
                 }
                 Event::Log(dealer, log) => {
                     cache.logs.insert(dealer, log);
+                }
+                Event::DealerFinalized(log) => {
+                    cache.finalized_log.get_or_insert(log);
                 }
             }
         }
@@ -555,6 +571,13 @@ where
             .unwrap_or(false)
     }
 
+    /// Returns our locally finalized signed dealer log for `epoch`, if persisted.
+    pub fn finalized_log(&self, epoch: EpochNum) -> Option<SignedDealerLog<V, P>> {
+        self.epochs
+            .get(&epoch)
+            .and_then(|cache| cache.finalized_log.clone())
+    }
+
     /// Returns the current epoch state, if initialized.
     pub fn epoch(&self) -> Option<(EpochNum, Epoch<V, P>)> {
         self.current.as_ref().map(|(e, s)| (*e, s.clone()))
@@ -572,14 +595,14 @@ where
         &mut self,
         reconciliation: Reconciliation,
     ) -> Result<(), Error> {
-        let mut store = self.reconciliation.take().expect("reconciliation");
+        let mut store = self.reconciliation.take().ok_or(Error::StorageClosed)?;
         store.put(RECONCILIATION_KEY, reconciliation);
         self.reconciliation = Some(store.sync().await?);
         Ok(())
     }
 
     async fn persist_event(&mut self, section: u64, record: &SealedRecord) -> Result<(), Error> {
-        let msgs = self.msgs.take().expect("msgs");
+        let msgs = self.msgs.take().ok_or(Error::StorageClosed)?;
         let (msgs, _, _) = msgs.append(section, record).await?;
         self.msgs = Some(msgs.sync(section).await?);
         Ok(())
@@ -683,12 +706,32 @@ where
         Ok(true)
     }
 
+    /// Persists our own finalized signed dealer log so restarts cannot sign a
+    /// conflicting log if late acks arrive before block inclusion.
+    pub async fn append_finalized_log(
+        &mut self,
+        epoch: EpochNum,
+        log: SignedDealerLog<V, P>,
+    ) -> Result<bool, Error> {
+        if self.finalized_log(epoch).is_some() {
+            return Ok(false);
+        }
+
+        let section = epoch.get();
+        let event = Event::DealerFinalized(log.clone());
+        let record = self.seal_record(RECORD_KIND_EVENT, epoch, &event.encode())?;
+        self.persist_event(section, &record).await?;
+
+        self.get_or_create_epoch(epoch).finalized_log = Some(log);
+        Ok(true)
+    }
+
     /// Persists epoch state.
     pub async fn set_epoch(&mut self, epoch: EpochNum, state: Epoch<V, P>) -> Result<(), Error> {
         // Persist to metadata using epoch number as key
         let epoch_key = epoch.get();
         let record = self.seal_record(RECORD_KIND_EPOCH, epoch, &state.encode())?;
-        let mut states = self.states.take().expect("states");
+        let mut states = self.states.take().ok_or(Error::StorageClosed)?;
         if states.put(epoch_key, record).is_some() {
             warn!(%epoch, "overwriting existing epoch state");
         }
@@ -704,18 +747,49 @@ where
         let min_epoch = min.get();
 
         // Prune msgs journal
-        let msgs = self.msgs.take().expect("msgs");
+        let msgs = self.msgs.take().ok_or(Error::StorageClosed)?;
         let (msgs, _) = msgs.prune(min_epoch).await?;
         self.msgs = Some(msgs);
 
         // Prune states metadata - remove all epochs < min
-        let mut states = self.states.take().expect("states");
+        let mut states = self.states.take().ok_or(Error::StorageClosed)?;
         states.retain(|&epoch_key, _| epoch_key >= min_epoch);
         self.states = Some(states.sync().await?);
 
         // Remove old epoch caches
         self.epochs.retain(|&epoch, _| epoch >= min);
         Ok(())
+    }
+
+    /// Drops the journal handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_msgs(&mut self) {
+        self.msgs = None;
+    }
+
+    /// Drops the epoch metadata handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_states(&mut self) {
+        self.states = None;
+    }
+
+    /// Drops the reconciliation handle so tests can observe [`Error::StorageClosed`].
+    #[cfg(test)]
+    pub(crate) fn close_reconciliation(&mut self) {
+        self.reconciliation = None;
+    }
+
+    /// Seals and journals caller-supplied event bytes.
+    ///
+    /// Recovery tests use this to persist a record that decrypts but does not decode.
+    #[cfg(test)]
+    pub(crate) async fn append_plaintext_event(
+        &mut self,
+        epoch: EpochNum,
+        plaintext: &[u8],
+    ) -> Result<(), Error> {
+        let record = self.seal_record(RECORD_KIND_EVENT, epoch, plaintext)?;
+        self.persist_event(epoch.get(), &record).await
     }
 
     /// Create a Dealer for the given epoch, replaying any stored acks.
@@ -741,6 +815,17 @@ where
             share,
         )
         .expect("should be able to create dealer");
+
+        // If we already finalized and persisted our signed log before a crash, restore it
+        // verbatim and keep `dealer: None` so late acks cannot produce a conflicting log.
+        if let Some(finalized) = self.finalized_log(epoch) {
+            return Some(Dealer {
+                dealer: None,
+                pub_msg,
+                unsent: BTreeMap::new(),
+                finalized: Some(finalized),
+            });
+        }
 
         // Replay stored acks
         let mut unsent: BTreeMap<P, DealerPrivMsg> = priv_msgs.into_iter().collect();
@@ -785,6 +870,7 @@ where
         Ok(Player {
             player: crypto_player,
             acks,
+            unpersisted: BTreeMap::new(),
         })
     }
 }
@@ -858,18 +944,29 @@ impl<V: Variant, C: Signer> Dealer<V, C> {
         }
     }
 
-    /// Finalize the dealer and produce a signed log for inclusion in a block.
-    pub fn finalize<M: Faults>(&mut self) {
+    /// Finalize the dealer, persist the signed log so restarts cannot equivocate,
+    /// and cache it for inclusion in a block.
+    pub async fn finalize<E, M>(
+        &mut self,
+        storage: &mut Storage<E, V, C::PublicKey>,
+        epoch: EpochNum,
+    ) -> Result<(), Error>
+    where
+        E: Clock + RuntimeStorage + Metrics + CryptoRng,
+        M: Faults,
+    {
         if self.finalized.is_some() {
-            return;
+            return Ok(());
         }
 
         // Even after the finalized_log is taken, we won't attempt to finalize again
         // because the dealer will be None.
         if let Some(dealer) = self.dealer.take() {
             let log = dealer.finalize::<M>();
+            storage.append_finalized_log(epoch, log.clone()).await?;
             self.finalized = Some(log);
         }
+        Ok(())
     }
 
     /// Returns a clone of the finalized log if it exists.
@@ -895,12 +992,18 @@ impl<V: Variant, C: Signer> Dealer<V, C> {
     }
 }
 
+/// Unpersisted dealing and ack awaiting retry after a transient storage failure.
+type PendingDealing<V, P> = (DealerPubMsg<V>, DealerPrivMsg, PlayerAck<P>);
+
 /// Internal state for a player in the current round.
 pub struct Player<V: Variant, C: Signer> {
     player: CryptoPlayer<V, C>,
-    /// Acks we've generated, keyed by dealer. Once we generate an ack for a dealer,
-    /// we will not generate a different one (to avoid conflicting votes).
+    /// Acks we've generated and durably persisted, keyed by dealer. Once we generate
+    /// an ack for a dealer, we will not generate a different one (to avoid conflicting votes).
     acks: BTreeMap<C::PublicKey, PlayerAck<C::PublicKey>>,
+    /// Dealings already committed inside `self.player` whose journal write failed.
+    /// Retried on redelivery so a transient storage error never permanently drops the ack.
+    unpersisted: BTreeMap<C::PublicKey, PendingDealing<V, C::PublicKey>>,
 }
 
 /// Public DKG output together with this player's secret share.
@@ -922,13 +1025,29 @@ impl<V: Variant, C: Signer> Player<V, C> {
         E: Clock + RuntimeStorage + Metrics + CryptoRng,
         M: Faults,
     {
-        // If we've already generated an ack, return the cached version
+        // If we've already persisted and generated an ack, return the cached version.
         if let Some(ack) = self.acks.get(&dealer) {
             return Some(ack.clone());
         }
 
-        // Otherwise generate a new ack. `dealer_message` records the dealing in the player
-        // view before we can persist it, and a second call then returns `Ok(None)`.
+        // If a previous call committed the dealing in `self.player` but failed to persist it,
+        // retry persisting that exact dealing before emitting the ack.
+        if let Some((saved_pub, saved_priv, saved_ack)) = self.unpersisted.get(&dealer) {
+            if let Err(err) = storage
+                .append_dealing(epoch, dealer.clone(), saved_pub.clone(), saved_priv.clone())
+                .await
+            {
+                error!(?epoch, ?dealer, %err, "failed to persist retried DKG dealing");
+                return None;
+            }
+            let ack = saved_ack.clone();
+            self.unpersisted.remove(&dealer);
+            self.acks.insert(dealer, ack.clone());
+            return Some(ack);
+        }
+
+        // Otherwise generate a new ack. `dealer_message` records the dealing in `self.player`
+        // before we can persist it, so stash it in `self.unpersisted` if persistence fails.
         let Ok(Some(ack)) = self.player.dealer_message::<M>(
             dealer.clone(),
             pub_msg.clone(),
@@ -936,17 +1055,14 @@ impl<V: Variant, C: Signer> Player<V, C> {
         ) else {
             return None;
         };
-        match storage
-            .append_dealing(epoch, dealer.clone(), pub_msg, priv_msg)
+        if let Err(err) = storage
+            .append_dealing(epoch, dealer.clone(), pub_msg.clone(), priv_msg.clone())
             .await
         {
-            Ok(true) | Ok(false) => {}
-            Err(err) => {
-                error!(?epoch, ?dealer, %err, "failed to persist DKG dealing");
-            }
+            error!(?epoch, ?dealer, %err, "failed to persist DKG dealing");
+            self.unpersisted.insert(dealer, (pub_msg, priv_msg, ack));
+            return None;
         }
-        // Cache even when the journal write failed. Dropping the ack here makes every later
-        // delivery of this dealing return `None`, so the dealer finalizes the player as a reveal.
         self.acks.insert(dealer, ack.clone());
         Some(ack)
     }

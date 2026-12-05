@@ -183,3 +183,22 @@ fn local_share_validation_is_checked_without_panicking() {
     assert!(validate_share(&checkpoint.output, &participant, &wrong_index).is_err());
     assert!(validate_anchor(&setup().0, &checkpoint, Height::new(10)).is_err());
 }
+
+#[test]
+fn epoch_length_one_is_rejected_by_validate_and_decode() {
+    let (mut config, _, _, _) = setup();
+    config.epoch_length = NZU64!(1);
+    assert!(matches!(
+        config.validate(),
+        Err(crate::public::Error::InvalidEpochLength)
+    ));
+
+    let mut encoded = config.encode();
+    let cfg = crate::public::ProtocolConfigReadCfg {
+        max_namespace_len: 128,
+        max_participants: commonware_utils::NZU32!(16),
+        max_round_schedule_len: 16,
+        max_supported_mode: crate::MAX_SUPPORTED_MODE,
+    };
+    assert!(DkgProtocolConfig::<MinSig, ed25519::PublicKey>::read_cfg(&mut encoded, &cfg).is_err());
+}
