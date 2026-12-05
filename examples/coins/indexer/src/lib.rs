@@ -122,9 +122,6 @@ struct VerifierState {
     scheme: Scheme,
     latest_epoch: Epoch,
     output: Option<DkgOutput>,
-    /// True when `latest_epoch` was advanced by replaying the exact same
-    /// output from an earlier epoch rather than a distinct reshared output.
-    replayed_previous_output: bool,
 }
 
 impl VerifierState {
@@ -133,7 +130,6 @@ impl VerifierState {
             scheme: initial_scheme,
             latest_epoch: initial_epoch,
             output,
-            replayed_previous_output: false,
         }
     }
 
@@ -158,17 +154,18 @@ impl VerifierState {
         if epoch < self.latest_epoch {
             return Ok(false);
         }
-        if epoch == self.latest_epoch && self.output.as_ref() == Some(&output) {
+        // Replaying the already-installed output at the same or a newer epoch is a
+        // no-op: do not advance `latest_epoch` or overwrite persisted state so a
+        // replayed output cannot lock out a genuinely reshared output for that epoch.
+        if self.output.as_ref() == Some(&output) {
             return Ok(false);
         }
-        if epoch == self.latest_epoch && self.output.is_some() && !self.replayed_previous_output {
+        if epoch == self.latest_epoch && self.output.is_some() {
             return Err("conflicting DKG output for current epoch");
         }
 
-        let same_as_previous = epoch > self.latest_epoch && self.output.as_ref() == Some(&output);
         self.output = Some(output);
         self.latest_epoch = epoch;
-        self.replayed_previous_output = same_as_previous;
         Ok(true)
     }
 }
@@ -1100,23 +1097,23 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
-        let output = output(30);
-        let indexer = Indexer::new_from_output(output.clone(), NZU32!(4))
-            .with_dkg_output_state_dir(path.clone());
+        let output0 = output_with_players(30, 100);
+        let output1 = output_with_players(30, 200);
+        let output2 = output_with_players(30, 300);
+        let indexer =
+            Indexer::new_from_output(output0, NZU32!(4)).with_dkg_output_state_dir(path.clone());
 
         indexer.store.write().unwrap().max_observed_epoch = Epoch::new(2);
         indexer
-            .submit_dkg_output(Epoch::new(2), output.clone())
+            .submit_dkg_output(Epoch::new(2), output2.clone())
             .unwrap();
-        indexer
-            .submit_dkg_output(Epoch::new(1), output.clone())
-            .unwrap();
+        indexer.submit_dkg_output(Epoch::new(1), output1).unwrap();
 
         let (epoch, persisted) = load_dkg_output(&path, NZU32!(4))
             .unwrap()
             .expect("persisted checkpoint");
         assert_eq!(epoch, Epoch::new(2));
-        assert_eq!(persisted, output);
+        assert_eq!(persisted, output2);
         let _ = fs::remove_dir_all(path);
     }
 
@@ -1227,12 +1224,13 @@ mod tests {
 
     #[test]
     fn unobserved_future_dkg_output_epoch_cannot_lock_out_indexer() {
-        let output = output(31);
-        let indexer = Indexer::new_from_output(output.clone(), NZU32!(4));
+        let output0 = output_with_players(31, 100);
+        let output1 = output_with_players(31, 200);
+        let indexer = Indexer::new_from_output(output0, NZU32!(4));
 
         for future_epoch in [Epoch::new(1), Epoch::new(u64::MAX)] {
             let err = indexer
-                .submit_dkg_output(future_epoch, output.clone())
+                .submit_dkg_output(future_epoch, output1.clone())
                 .unwrap_err();
             assert_eq!(err, "DKG output epoch is ahead of observed chain epochs");
         }
@@ -1241,9 +1239,9 @@ mod tests {
             Epoch::zero()
         );
 
-        // Once epoch 1 is observed via a verified consensus artifact, epoch 1 is accepted.
+        // Once epoch 1 is observed via a verified consensus artifact, a distinct epoch-1 output is accepted.
         indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
-        indexer.submit_dkg_output(Epoch::new(1), output).unwrap();
+        indexer.submit_dkg_output(Epoch::new(1), output1).unwrap();
         assert_eq!(
             indexer.store.read().unwrap().verifier.latest_epoch,
             Epoch::new(1)
@@ -1252,6 +1250,9 @@ mod tests {
 
     #[test]
     fn replaying_previous_dkg_output_cannot_lock_out_honest_next_epoch_output() {
+        let path =
+            std::env::temp_dir().join(format!("coins-indexer-dkg-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
         let output0 = output_with_players(40, 100);
         let output1 = output_with_players(40, 200);
         let output_conflict = output_with_players(40, 300);
@@ -1259,26 +1260,48 @@ mod tests {
         assert_ne!(output0, output1);
         assert_ne!(output1, output_conflict);
 
-        let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4));
+        let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4))
+            .with_dkg_output_state_dir(path.clone());
         indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
 
-        // Attacker replays the epoch-0 output at observed epoch 1.
-        indexer.submit_dkg_output(Epoch::new(1), output0).unwrap();
-
-        // The honest distinct epoch-1 output must still replace the replay.
+        // Replaying the epoch-0 output at observed epoch 1 must be a no-op:
+        // it neither latches `latest_epoch` nor writes a replayed epoch to disk.
         indexer
+            .submit_dkg_output(Epoch::new(1), output0.clone())
+            .unwrap();
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.latest_epoch,
+            Epoch::zero()
+        );
+        assert!(load_dkg_output(&path, NZU32!(4)).unwrap().is_none());
+
+        // Simulate a restart from disk; the honest distinct epoch-1 output must still install.
+        let restarted =
+            Indexer::new_from_output(output0, NZU32!(4)).with_dkg_output_state_dir(path.clone());
+        restarted.store.write().unwrap().max_observed_epoch = Epoch::new(1);
+        restarted
             .submit_dkg_output(Epoch::new(1), output1.clone())
             .unwrap();
         assert_eq!(
-            indexer.store.read().unwrap().verifier.output.as_ref(),
+            restarted.store.read().unwrap().verifier.latest_epoch,
+            Epoch::new(1)
+        );
+        assert_eq!(
+            restarted.store.read().unwrap().verifier.output.as_ref(),
             Some(&output1)
         );
+        let (persisted_epoch, persisted_output) = load_dkg_output(&path, NZU32!(4))
+            .unwrap()
+            .expect("honest epoch-1 checkpoint persisted");
+        assert_eq!(persisted_epoch, Epoch::new(1));
+        assert_eq!(persisted_output, output1);
 
         // Once a distinct output is installed for epoch 1, conflicting outputs fail.
         assert_eq!(
-            indexer.submit_dkg_output(Epoch::new(1), output_conflict),
+            restarted.submit_dkg_output(Epoch::new(1), output_conflict),
             Err("conflicting DKG output for current epoch")
         );
+        let _ = fs::remove_dir_all(path);
     }
 
     #[tokio::test]
