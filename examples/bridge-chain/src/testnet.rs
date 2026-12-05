@@ -21,7 +21,7 @@ use commonware_p2p::{
     Ingress, Manager,
 };
 use commonware_parallel::Sequential;
-use commonware_runtime::{tokio, Handle, Runner as _, Supervisor as _};
+use commonware_runtime::{tokio, Handle, Runner as _, Spawner as _, Supervisor as _};
 use commonware_utils::{
     ordered::{Map, Set},
     union, Hostname, N3f1, NZUsize,
@@ -120,6 +120,8 @@ pub struct NodeConfig {
     pub dkg_storage_key: String,
     pub output: String,
     pub foreign_output: String,
+    #[serde(default)]
+    pub foreign_max_participants: Option<NonZeroU32>,
     pub share: String,
     pub peer_config: PeerConfig<PublicKey>,
     pub listen_address: SocketAddr,
@@ -579,6 +581,7 @@ fn write_chain(
             dkg_storage_key: encode_storage_key(&material.dkg_storage_keys[index]),
             output: encode(&material.output),
             foreign_output: encode(foreign_output),
+            foreign_max_participants: NonZeroU32::new(foreign_output.players().len() as u32),
             share: encode(share),
             peer_config: material.peer_config.clone(),
             listen_address,
@@ -681,12 +684,16 @@ fn run_config(config: NodeConfig) -> Result<(), Error> {
     let runtime =
         tokio::Runner::new(tokio::Config::new().with_storage_directory(config.storage_dir.clone()));
     runtime.start(|context| async move {
-        let (_rpc_server, engine_handle) = start_node(context, config).await?;
-        wait_for_shutdown(engine_handle).await
+        let (rpc_server, engine_handle) = start_node(&context, config).await?;
+        wait_for_shutdown(context, rpc_server, engine_handle).await
     })
 }
 
-async fn wait_for_shutdown(engine_handle: Handle<()>) -> Result<(), Error> {
+async fn wait_for_shutdown(
+    context: tokio::Context,
+    rpc_server: nunchi_rpc::ServerHandle,
+    engine_handle: Handle<()>,
+) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use ::tokio::signal::unix::{signal, SignalKind};
@@ -695,13 +702,18 @@ async fn wait_for_shutdown(engine_handle: Handle<()>) -> Result<(), Error> {
         ::tokio::select! {
             _ = sigint.recv() => {
                 info!("received SIGINT, shutting down");
+                let _ = rpc_server.stop();
+                let _ = context.child("shutdown").stop(0, None).await;
                 Ok(())
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM, shutting down");
+                let _ = rpc_server.stop();
+                let _ = context.child("shutdown").stop(0, None).await;
                 Ok(())
             }
             result = engine_handle => {
+                let _ = rpc_server.stop();
                 result.map_err(Error::Engine)
             }
         }
@@ -712,9 +724,12 @@ async fn wait_for_shutdown(engine_handle: Handle<()>) -> Result<(), Error> {
             result = ::tokio::signal::ctrl_c() => {
                 result.map_err(Error::Io)?;
                 info!("received Ctrl-C, shutting down");
+                let _ = rpc_server.stop();
+                let _ = context.child("shutdown").stop(0, None).await;
                 Ok(())
             }
             result = engine_handle => {
+                let _ = rpc_server.stop();
                 result.map_err(Error::Engine)
             }
         }
@@ -722,7 +737,7 @@ async fn wait_for_shutdown(engine_handle: Handle<()>) -> Result<(), Error> {
 }
 
 async fn start_node(
-    context: tokio::Context,
+    context: &tokio::Context,
     config: NodeConfig,
 ) -> Result<(nunchi_rpc::ServerHandle, Handle<()>), Error> {
     let prune_config = config.prune_config()?;
@@ -733,7 +748,8 @@ async fn start_node(
         .ok_or(Error::EmptyValidatorSet)?;
     let output = decode_output(&config.output, max_participants)?;
     let share = decode_unit::<group::Share>(&config.share, "share")?;
-    let foreign_output = decode_output(&config.foreign_output, max_participants)?;
+    let foreign_max_participants = config.foreign_max_participants.unwrap_or(max_participants);
+    let foreign_output = decode_output(&config.foreign_output, foreign_max_participants)?;
     let foreign_consensus_namespace = union(config.foreign_namespace.as_bytes(), b"_CONSENSUS");
     let foreign_verifier =
         <Provider<Scheme, ed25519::PrivateKey> as EpochProvider>::certificate_verifier(

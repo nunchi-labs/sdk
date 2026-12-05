@@ -1,5 +1,5 @@
 use crate::CUSTOM_NAMESPACE;
-use commonware_codec::{EncodeSize, Error, Read, ReadExt, Write};
+use commonware_codec::{EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use nunchi_common::Operation;
 
 const OP_SET_VALUE: u8 = 0;
@@ -49,6 +49,10 @@ impl EncodeSize for CustomOperation {
             Self::ClearValue => 0,
         }
     }
+}
+
+impl MaxEncodeSize for CustomOperation {
+    const MAX_ENCODE_SIZE: usize = 1 + u64::SIZE;
 }
 
 impl Operation for CustomOperation {

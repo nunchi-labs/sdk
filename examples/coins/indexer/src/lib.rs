@@ -14,7 +14,7 @@ use axum::{
 };
 use commonware_codec::{Decode, DecodeExt, Encode, EncodeSize, FixedSize, Write};
 use commonware_consensus::{
-    types::{Epoch, EpochInfo, Epocher, FixedEpocher, Round, View},
+    types::{Epoch, Round, View},
     Epochable, Viewable,
 };
 use commonware_cryptography::{
@@ -30,8 +30,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::union;
 use futures::{SinkExt, StreamExt};
 use nunchi_coins_chain::{
-    Block, Finalized, Identity, Notarized, PublicKey, Scheme, Seed, BLOCKS_PER_EPOCH,
-    MAX_SUPPORTED_MODE, NAMESPACE,
+    Block, Finalized, Identity, Notarized, PublicKey, Scheme, Seed, MAX_SUPPORTED_MODE, NAMESPACE,
 };
 use serde::Serialize;
 use std::{
@@ -39,10 +38,13 @@ use std::{
     fs, io,
     num::NonZeroU32,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    Semaphore,
+};
 use tower_http::{
     cors::CorsLayer,
     services::{ServeDir, ServeFile},
@@ -56,10 +58,15 @@ pub const LATEST: &str = "latest";
 /// `Bytes` limit is 2 MiB, which rejects artifacts the node is allowed to send.
 pub const MAX_UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DKG_OUTPUT_STATE_FILE: &str = "dkg-output.latest";
+const DKG_OUTPUT_STATE_MAGIC: [u8; 4] = *b"DKG2";
 const UPLOAD_PENDING: &str = "upload pending";
 const CONFLICT_SEED: &str = "conflicting seed";
 const CONFLICT_NOTARIZATION: &str = "conflicting notarization";
 const CONFLICT_FINALIZATION: &str = "conflicting finalization";
+const CONSENSUS_BROADCAST_CAPACITY: usize = 256;
+const MAX_WS_CONNECTIONS: usize = 256;
+const MAX_CONCURRENT_VERIFICATIONS: usize = 32;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BlockCfg = (NonZeroU32, ());
 type DkgOutputCfg = (NonZeroU32, ModeVersion);
@@ -78,6 +85,13 @@ pub enum Kind {
     Finalization = 2,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedDkgOutput {
+    pub epoch: Epoch,
+    pub output: DkgOutput,
+    pub carried_forward: bool,
+}
+
 pub struct Store {
     seeds: BTreeMap<Round, Seed>,
     notarizations: BTreeMap<ArtifactKey, Notarized>,
@@ -87,6 +101,7 @@ pub struct Store {
     finalization_uploads: BTreeSet<ArtifactKey>,
     finalized_height_to_key: BTreeMap<u64, ArtifactKey>,
     blocks_by_digest: BTreeMap<Digest, Block>,
+    max_observed_epoch: Epoch,
     verifier: VerifierState,
 }
 
@@ -95,6 +110,7 @@ impl Store {
         initial_epoch: Epoch,
         initial_scheme: Scheme,
         initial_output: Option<DkgOutput>,
+        carried_forward: bool,
     ) -> Self {
         Self {
             seeds: BTreeMap::new(),
@@ -105,7 +121,13 @@ impl Store {
             finalization_uploads: BTreeSet::new(),
             finalized_height_to_key: BTreeMap::new(),
             blocks_by_digest: BTreeMap::new(),
-            verifier: VerifierState::new(initial_epoch, initial_scheme, initial_output),
+            max_observed_epoch: initial_epoch,
+            verifier: VerifierState::new(
+                initial_epoch,
+                initial_scheme,
+                initial_output,
+                carried_forward,
+            ),
         }
     }
 }
@@ -114,13 +136,23 @@ struct VerifierState {
     scheme: Scheme,
     latest_epoch: Epoch,
     output: Option<DkgOutput>,
+    // True when `output` was carried forward unchanged from an earlier epoch
+    // into `latest_epoch`, allowing a distinct reshared output for `latest_epoch`
+    // to replace it even after restart.
+    carried_forward: bool,
 }
 
 impl VerifierState {
-    fn new(initial_epoch: Epoch, initial_scheme: Scheme, output: Option<DkgOutput>) -> Self {
+    fn new(
+        initial_epoch: Epoch,
+        initial_scheme: Scheme,
+        output: Option<DkgOutput>,
+        carried_forward: bool,
+    ) -> Self {
         Self {
             scheme: initial_scheme,
             latest_epoch: initial_epoch,
+            carried_forward: carried_forward && output.is_some(),
             output,
         }
     }
@@ -129,23 +161,45 @@ impl VerifierState {
         self.scheme.clone()
     }
 
-    fn install_output(&mut self, epoch: Epoch, output: DkgOutput) -> Result<bool, &'static str> {
+    fn install_output(
+        &mut self,
+        epoch: Epoch,
+        output: DkgOutput,
+        max_observed_epoch: Epoch,
+    ) -> Result<Option<bool>, &'static str> {
         if output.public().public() != self.scheme.identity() {
             return Err("DKG output changed the threshold identity");
         }
+        // Only accept DKG checkpoints for epochs already authenticated by a
+        // threshold-signed consensus artifact (seed, notarization, or finalization).
+        if epoch > max_observed_epoch {
+            return Err("DKG output epoch is ahead of observed chain epochs");
+        }
         if epoch < self.latest_epoch {
-            return Ok(false);
+            return Ok(None);
         }
-        if epoch == self.latest_epoch && self.output.as_ref() == Some(&output) {
-            return Ok(false);
-        }
-        if epoch == self.latest_epoch && self.output.is_some() {
-            return Err("conflicting DKG output for current epoch");
+        if epoch == self.latest_epoch {
+            if self.output.as_ref() == Some(&output) {
+                return Ok(None);
+            }
+            if self.output.is_some() && !self.carried_forward {
+                return Err("conflicting DKG output for current epoch");
+            }
+            self.output = Some(output);
+            self.carried_forward = false;
+            return Ok(Some(false));
         }
 
+        // Advancing into a newer observed epoch with the identical prior output
+        // may be either a carry-forward after a failed transition or a replay of
+        // the public previous output. Advance and persist `latest_epoch`, but
+        // keep `carried_forward = true` so a distinct reshared output for this
+        // epoch is not locked out.
+        let carried_forward = self.output.as_ref() == Some(&output);
         self.output = Some(output);
         self.latest_epoch = epoch;
-        Ok(true)
+        self.carried_forward = carried_forward;
+        Ok(Some(carried_forward))
     }
 }
 
@@ -153,16 +207,19 @@ impl VerifierState {
 pub struct Indexer {
     participants: NonZeroU32,
     dkg_output_state_dir: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
     store: Arc<RwLock<Store>>,
-    consensus_tx: broadcast::Sender<Vec<u8>>,
+    consensus_tx: broadcast::Sender<Bytes>,
     summary_tx: broadcast::Sender<SummaryEvent>,
+    ws_slots: Arc<Semaphore>,
+    verify_slots: Arc<Semaphore>,
 }
 
 impl Indexer {
     pub fn new(identity: Identity, participants: NonZeroU32) -> Self {
         let namespace = union(NAMESPACE, b"_CONSENSUS");
         let scheme = Scheme::certificate_verifier(&namespace, identity);
-        Self::from_scheme(participants, Epoch::zero(), scheme, None)
+        Self::from_scheme(participants, Epoch::zero(), scheme, None, false)
     }
 
     pub fn new_from_output(output: DkgOutput, participants: NonZeroU32) -> Self {
@@ -172,7 +229,19 @@ impl Indexer {
     pub fn new_from_output_at(epoch: Epoch, output: DkgOutput, participants: NonZeroU32) -> Self {
         let namespace = union(NAMESPACE, b"_CONSENSUS");
         let scheme = Scheme::certificate_verifier(&namespace, *output.public().public());
-        Self::from_scheme(participants, epoch, scheme, Some(output))
+        Self::from_scheme(participants, epoch, scheme, Some(output), false)
+    }
+
+    pub fn new_from_persisted(state: PersistedDkgOutput, participants: NonZeroU32) -> Self {
+        let namespace = union(NAMESPACE, b"_CONSENSUS");
+        let scheme = Scheme::certificate_verifier(&namespace, *state.output.public().public());
+        Self::from_scheme(
+            participants,
+            state.epoch,
+            scheme,
+            Some(state.output),
+            state.carried_forward,
+        )
     }
 
     fn from_scheme(
@@ -180,15 +249,24 @@ impl Indexer {
         initial_epoch: Epoch,
         scheme: Scheme,
         output: Option<DkgOutput>,
+        carried_forward: bool,
     ) -> Self {
-        let (consensus_tx, _) = broadcast::channel(1024);
-        let (summary_tx, _) = broadcast::channel(1024);
+        let (consensus_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
+        let (summary_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
         Self {
             participants,
             dkg_output_state_dir: None,
-            store: Arc::new(RwLock::new(Store::new(initial_epoch, scheme, output))),
+            persist_lock: Arc::new(Mutex::new(())),
+            store: Arc::new(RwLock::new(Store::new(
+                initial_epoch,
+                scheme,
+                output,
+                carried_forward,
+            ))),
             consensus_tx,
             summary_tx,
+            ws_slots: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+            verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
         }
     }
 
@@ -206,14 +284,26 @@ impl Indexer {
     }
 
     pub fn submit_dkg_output(&self, epoch: Epoch, output: DkgOutput) -> Result<(), &'static str> {
-        let installed = {
+        let installed_carried_forward = {
             let mut store = self.store.write().unwrap();
-            store.verifier.install_output(epoch, output.clone())?
+            let observed = store.max_observed_epoch;
+            store
+                .verifier
+                .install_output(epoch, output.clone(), observed)?
         };
-        if installed {
+        if let Some(carried_forward) = installed_carried_forward {
             if let Some(path) = &self.dkg_output_state_dir {
-                if let Err(error) = persist_dkg_output(path, epoch, &output) {
-                    warn!(%epoch, %error, "failed to persist DKG output");
+                let _guard = self.persist_lock.lock().unwrap();
+                let is_current = {
+                    let store = self.store.read().unwrap();
+                    store.verifier.latest_epoch == epoch
+                        && store.verifier.carried_forward == carried_forward
+                        && store.verifier.output.as_ref() == Some(&output)
+                };
+                if is_current {
+                    if let Err(error) = persist_dkg_output(path, epoch, carried_forward, &output) {
+                        warn!(%epoch, %error, "failed to persist DKG output");
+                    }
                 }
             }
         }
@@ -224,31 +314,34 @@ impl Indexer {
         let round = seed.round();
         let view = seed.view();
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(store.seeds.get(&round), &seed, CONFLICT_SEED) {
                 return outcome;
             }
-            if !store.seed_uploads.insert(round) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(seed.epoch())
         };
+        // Verify before taking any in-flight slot so forged artifacts cannot lock out honest nodes.
         if !seed.verify(&scheme) {
-            self.store.write().unwrap().seed_uploads.remove(&round);
             return Err("invalid seed signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.seed_uploads.remove(&round);
         if let Some(outcome) = stored_outcome(store.seeds.get(&round), &seed, CONFLICT_SEED) {
             return outcome;
+        }
+        if !store.seed_uploads.insert(round) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.seed_uploads.remove(&round);
+        if seed.epoch() > store.max_observed_epoch {
+            store.max_observed_epoch = seed.epoch();
         }
         store.seeds.insert(round, seed.clone());
 
         let mut data = vec![0u8; u8::SIZE + seed.encode_size()];
         data[0] = Kind::Seed as u8;
         seed.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self.summary_tx.send(SummaryEvent {
             kind: "seed",
             view: Some(view.get()),
@@ -278,12 +371,13 @@ impl Indexer {
 
     pub fn submit_notarization(&self, notarized: Notarized) -> Result<(), &'static str> {
         let view = notarized.proof.view();
-        let Some(epoch) = block_epoch(&notarized.block) else {
-            return Err("unsupported block height");
-        };
+        let epoch = notarized.proof.epoch();
+        if notarized.block.header.context.round.epoch() != epoch {
+            return Err("block epoch does not match proof epoch");
+        }
         let key = ArtifactKey { epoch, view };
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(
                 store.notarizations.get(&key),
                 &notarized,
@@ -291,28 +385,26 @@ impl Indexer {
             ) {
                 return outcome;
             }
-            if !store.notarization_uploads.insert(key) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(epoch)
         };
         if !notarized.verify(&scheme, &Sequential) {
-            self.store
-                .write()
-                .unwrap()
-                .notarization_uploads
-                .remove(&key);
             return Err("invalid notarization signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.notarization_uploads.remove(&key);
         if let Some(outcome) = stored_outcome(
             store.notarizations.get(&key),
             &notarized,
             CONFLICT_NOTARIZATION,
         ) {
             return outcome;
+        }
+        if !store.notarization_uploads.insert(key) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.notarization_uploads.remove(&key);
+        if epoch > store.max_observed_epoch {
+            store.max_observed_epoch = epoch;
         }
         store
             .blocks_by_digest
@@ -322,7 +414,7 @@ impl Indexer {
         let mut data = vec![0u8; u8::SIZE + notarized.encode_size()];
         data[0] = Kind::Notarization as u8;
         notarized.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self
             .summary_tx
             .send(SummaryEvent::from_notarized("notarization", &notarized));
@@ -349,12 +441,13 @@ impl Indexer {
 
     pub fn submit_finalization(&self, finalized: Finalized) -> Result<(), &'static str> {
         let view = finalized.proof.view();
-        let Some(epoch) = block_epoch(&finalized.block) else {
-            return Err("unsupported block height");
-        };
+        let epoch = finalized.proof.epoch();
+        if finalized.block.header.context.round.epoch() != epoch {
+            return Err("block epoch does not match proof epoch");
+        }
         let key = ArtifactKey { epoch, view };
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(
                 store.finalizations.get(&key),
                 &finalized,
@@ -362,28 +455,26 @@ impl Indexer {
             ) {
                 return outcome;
             }
-            if !store.finalization_uploads.insert(key) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(epoch)
         };
         if !finalized.verify(&scheme, &Sequential) {
-            self.store
-                .write()
-                .unwrap()
-                .finalization_uploads
-                .remove(&key);
             return Err("invalid finalization signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.finalization_uploads.remove(&key);
         if let Some(outcome) = stored_outcome(
             store.finalizations.get(&key),
             &finalized,
             CONFLICT_FINALIZATION,
         ) {
             return outcome;
+        }
+        if !store.finalization_uploads.insert(key) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.finalization_uploads.remove(&key);
+        if epoch > store.max_observed_epoch {
+            store.max_observed_epoch = epoch;
         }
         store
             .blocks_by_digest
@@ -395,7 +486,7 @@ impl Indexer {
         let mut data = vec![0u8; u8::SIZE + finalized.encode_size()];
         data[0] = Kind::Finalization as u8;
         finalized.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self
             .summary_tx
             .send(SummaryEvent::from_finalized("finalization", &finalized));
@@ -449,7 +540,7 @@ impl Indexer {
         }
     }
 
-    pub fn consensus_subscriber(&self) -> broadcast::Receiver<Vec<u8>> {
+    pub fn consensus_subscriber(&self) -> broadcast::Receiver<Bytes> {
         self.consensus_tx.subscribe()
     }
 
@@ -560,9 +651,20 @@ async fn seed_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Seed::decode(body) {
-        Ok(seed) => upload_status(indexer.submit_seed(seed)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(seed) = Seed::decode(body) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_seed(seed))
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -580,9 +682,20 @@ async fn notarization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Notarized::decode_cfg(body, &indexer.block_cfg()) {
-        Ok(notarized) => upload_status(indexer.submit_notarization(notarized)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(notarized) = Notarized::decode_cfg(body, &indexer.block_cfg()) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_notarization(notarized))
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -600,9 +713,20 @@ async fn finalization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Finalized::decode_cfg(body, &indexer.block_cfg()) {
-        Ok(finalized) => upload_status(indexer.submit_finalization(finalized)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(finalized) = Finalized::decode_cfg(body, &indexer.block_cfg()) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_finalization(finalized))
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -636,12 +760,23 @@ async fn dkg_output_upload(
     Path(epoch): Path<u64>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match DkgOutput::decode_cfg(body, &indexer.dkg_output_cfg()) {
-        Ok(output) => match indexer.submit_dkg_output(Epoch::new(epoch), output) {
-            Ok(()) => StatusCode::OK,
-            Err(_) => StatusCode::UNAUTHORIZED,
-        },
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match DkgOutput::decode_cfg(body, &indexer.dkg_output_cfg()) {
+            Ok(output) => match indexer.submit_dkg_output(Epoch::new(epoch), output) {
+                Ok(()) => StatusCode::OK,
+                Err(_) => StatusCode::UNAUTHORIZED,
+            },
+            Err(_) => StatusCode::BAD_REQUEST,
+        }
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -672,14 +807,22 @@ async fn consensus_ws(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_consensus_ws(socket, indexer))
+    let Ok(permit) = indexer.ws_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.on_upgrade(move |socket| handle_consensus_ws(socket, indexer, permit))
+        .into_response()
 }
 
 async fn consensus_summary_ws(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_consensus_summary_ws(socket, indexer))
+    let Ok(permit) = indexer.ws_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.on_upgrade(move |socket| handle_consensus_summary_ws(socket, indexer, permit))
+        .into_response()
 }
 
 async fn consensus_summary_latest(
@@ -691,7 +834,11 @@ async fn consensus_summary_latest(
     }
 }
 
-async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<Indexer>) {
+async fn handle_consensus_ws(
+    socket: axum::extract::ws::WebSocket,
+    indexer: Arc<Indexer>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut consensus = indexer.consensus_subscriber();
 
@@ -705,11 +852,12 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
             message = consensus.recv() => {
                 match message {
                     Ok(data) => {
-                        if sender
-                            .send(axum::extract::ws::Message::Binary(data.into()))
-                            .await
-                            .is_err()
-                        {
+                        let sent = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Binary(data)),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -717,9 +865,11 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
                     // reconnects instead of treating the stream as gapless.
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "consensus websocket lagged");
-                        let _ = sender
-                            .send(axum::extract::ws::Message::Close(None))
-                            .await;
+                        let _ = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                     Err(RecvError::Closed) => break,
@@ -729,7 +879,11 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
     }
 }
 
-async fn handle_consensus_summary_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<Indexer>) {
+async fn handle_consensus_summary_ws(
+    socket: axum::extract::ws::WebSocket,
+    indexer: Arc<Indexer>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut consensus = indexer.summary_subscriber();
 
@@ -746,19 +900,22 @@ async fn handle_consensus_summary_ws(socket: axum::extract::ws::WebSocket, index
                         let Ok(data) = serde_json::to_string(&event) else {
                             continue;
                         };
-                        if sender
-                            .send(axum::extract::ws::Message::Text(data.into()))
-                            .await
-                            .is_err()
-                        {
+                        let sent = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Text(data.into())),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
                             break;
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "consensus summary websocket lagged");
-                        let _ = sender
-                            .send(axum::extract::ws::Message::Close(None))
-                            .await;
+                        let _ = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                     Err(RecvError::Closed) => break,
@@ -793,42 +950,77 @@ fn parse_index(query: &str) -> Option<u64> {
     u64::decode(raw).ok()
 }
 
-fn block_epoch(block: &Block) -> Option<Epoch> {
-    block_epoch_info(block).map(|info| info.epoch())
-}
-
-fn block_epoch_info(block: &Block) -> Option<EpochInfo> {
-    FixedEpocher::new(BLOCKS_PER_EPOCH).containing(block.header.height)
-}
-
 pub fn load_dkg_output(
     path: &FsPath,
     participants: NonZeroU32,
 ) -> Result<Option<(Epoch, DkgOutput)>, Box<dyn std::error::Error>> {
+    Ok(load_dkg_output_state(path, participants)?.map(|state| (state.epoch, state.output)))
+}
+
+pub fn load_dkg_output_state(
+    path: &FsPath,
+    participants: NonZeroU32,
+) -> Result<Option<PersistedDkgOutput>, Box<dyn std::error::Error>> {
     let path = path.join(DKG_OUTPUT_STATE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if bytes.len() < u64::SIZE {
-        return Err("invalid DKG output state".into());
-    }
+    let (epoch_bytes, carried_forward, output_bytes) = if bytes.starts_with(&DKG_OUTPUT_STATE_MAGIC)
+    {
+        let header_len = DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE + 1;
+        if bytes.len() < header_len {
+            return Err("invalid DKG output state".into());
+        }
+        let carried_forward = match bytes[DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE] {
+            0 => false,
+            1 => true,
+            _ => return Err("invalid DKG output state".into()),
+        };
+        (
+            &bytes[DKG_OUTPUT_STATE_MAGIC.len()..DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE],
+            carried_forward,
+            &bytes[header_len..],
+        )
+    } else {
+        if bytes.len() < u64::SIZE {
+            return Err("invalid DKG output state".into());
+        }
+        (&bytes[..u64::SIZE], false, &bytes[u64::SIZE..])
+    };
     let mut epoch = [0u8; u64::SIZE];
-    epoch.copy_from_slice(&bytes[..u64::SIZE]);
+    epoch.copy_from_slice(epoch_bytes);
     let output = DkgOutput::decode_cfg(
-        commonware_codec::Copying(&bytes[u64::SIZE..]),
+        commonware_codec::Copying(output_bytes),
         &(participants, MAX_SUPPORTED_MODE),
     )
     .map_err(|_| "invalid DKG output state")?;
-    Ok(Some((Epoch::new(u64::from_be_bytes(epoch)), output)))
+    Ok(Some(PersistedDkgOutput {
+        epoch: Epoch::new(u64::from_be_bytes(epoch)),
+        output,
+        carried_forward,
+    }))
 }
 
-fn persist_dkg_output(path: &FsPath, epoch: Epoch, output: &DkgOutput) -> io::Result<()> {
+fn persist_dkg_output(
+    path: &FsPath,
+    epoch: Epoch,
+    carried_forward: bool,
+    output: &DkgOutput,
+) -> io::Result<()> {
     fs::create_dir_all(path)?;
     let file = path.join(DKG_OUTPUT_STATE_FILE);
-    let tmp = path.join(format!("{DKG_OUTPUT_STATE_FILE}.tmp"));
-    let mut bytes = epoch.get().to_be_bytes().to_vec();
+    let tmp = path.join(format!(
+        "{DKG_OUTPUT_STATE_FILE}.tmp.{}.{}",
+        epoch.get(),
+        std::process::id()
+    ));
+    let mut bytes =
+        Vec::with_capacity(DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE + 1 + output.encode_size());
+    bytes.extend_from_slice(&DKG_OUTPUT_STATE_MAGIC);
+    bytes.extend_from_slice(&epoch.get().to_be_bytes());
+    bytes.push(u8::from(carried_forward));
     bytes.extend_from_slice(output.encode().as_ref());
     fs::write(&tmp, bytes)?;
     fs::rename(tmp, file)
@@ -866,6 +1058,7 @@ mod tests {
     use commonware_utils::{
         non_empty, ordered::Set, range::NonEmptyRange, test_rng, N3f1, TestRng, NZU32,
     };
+    use nunchi_coins_chain::BLOCKS_PER_EPOCH;
     use nunchi_coins_chain::{dummy_genesis_parent, Context, Seedable, StateCommitment};
 
     fn schemes() -> Vec<Scheme> {
@@ -999,22 +1192,23 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
-        let output = output(30);
-        let indexer = Indexer::new_from_output(output.clone(), NZU32!(4))
-            .with_dkg_output_state_dir(path.clone());
+        let output0 = output_with_players(30, 100);
+        let output1 = output_with_players(30, 200);
+        let output2 = output_with_players(30, 300);
+        let indexer =
+            Indexer::new_from_output(output0, NZU32!(4)).with_dkg_output_state_dir(path.clone());
 
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(2);
         indexer
-            .submit_dkg_output(Epoch::new(2), output.clone())
+            .submit_dkg_output(Epoch::new(2), output2.clone())
             .unwrap();
-        indexer
-            .submit_dkg_output(Epoch::new(1), output.clone())
-            .unwrap();
+        indexer.submit_dkg_output(Epoch::new(1), output1).unwrap();
 
         let (epoch, persisted) = load_dkg_output(&path, NZU32!(4))
             .unwrap()
             .expect("persisted checkpoint");
         assert_eq!(epoch, Epoch::new(2));
-        assert_eq!(persisted, output);
+        assert_eq!(persisted, output2);
         let _ = fs::remove_dir_all(path);
     }
 
@@ -1024,7 +1218,7 @@ mod tests {
         let indexer = Indexer::new(*schemes[0].identity(), NZU32!(4));
         let finalized = finalized(&schemes, 0, 1, 1);
         let key = ArtifactKey {
-            epoch: block_epoch(&finalized.block).expect("block epoch"),
+            epoch: finalized.proof.epoch(),
             view: finalized.proof.view(),
         };
         indexer
@@ -1097,5 +1291,192 @@ mod tests {
             "server did not finish the websocket close handshake"
         );
         server.abort();
+    }
+
+    #[test]
+    fn custom_epoch_length_finalizations_key_by_proof_epoch_without_conflict() {
+        let schemes = schemes();
+        let indexer = Indexer::new(*schemes[0].identity(), NZU32!(4));
+        // Both heights (1 and 10) fall inside the old hardcoded 200_000-block epoch 0,
+        // and both reuse view 1 after an epoch transition.
+        let epoch0 = finalized(&schemes, 0, 1, 1);
+        let epoch1 = finalized(&schemes, 1, 1, 10);
+
+        indexer.submit_finalization(epoch0).unwrap();
+        indexer.submit_finalization(epoch1).unwrap();
+        assert_eq!(indexer.store.read().unwrap().finalizations.len(), 2);
+    }
+
+    fn output_with_players(rng_seed: u64, player_seed: u64) -> DkgOutput {
+        let players = Set::from_iter_dedup(
+            (0..4).map(|offset| ed25519::PrivateKey::from_seed(player_seed + offset).public_key()),
+        );
+        let mut rng = TestRng::new(rng_seed);
+        deal::<MinSig, _, N3f1>(&mut rng, Mode::NonZeroCounter, players)
+            .expect("deal")
+            .0
+    }
+
+    #[test]
+    fn unobserved_future_dkg_output_epoch_cannot_lock_out_indexer() {
+        let output0 = output_with_players(31, 100);
+        let output1 = output_with_players(31, 200);
+        let indexer = Indexer::new_from_output(output0, NZU32!(4));
+
+        for future_epoch in [Epoch::new(1), Epoch::new(u64::MAX)] {
+            let err = indexer
+                .submit_dkg_output(future_epoch, output1.clone())
+                .unwrap_err();
+            assert_eq!(err, "DKG output epoch is ahead of observed chain epochs");
+        }
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.latest_epoch,
+            Epoch::zero()
+        );
+
+        // Once epoch 1 is observed via a verified consensus artifact, a distinct epoch-1 output is accepted.
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
+        indexer.submit_dkg_output(Epoch::new(1), output1).unwrap();
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.latest_epoch,
+            Epoch::new(1)
+        );
+    }
+
+    #[test]
+    fn carried_forward_dkg_output_advances_epoch_without_locking_out_reshared_output() {
+        let path =
+            std::env::temp_dir().join(format!("coins-indexer-dkg-carry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let output0 = output_with_players(40, 100);
+        let output1 = output_with_players(40, 200);
+        let output_conflict = output_with_players(40, 300);
+        assert_eq!(output0.public().public(), output1.public().public());
+        assert_eq!(output0.public().public(), output_conflict.public().public());
+        assert_ne!(output0, output1);
+        assert_ne!(output1, output_conflict);
+
+        let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4))
+            .with_dkg_output_state_dir(path.clone());
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
+
+        // Uploading the prior output at a new observed epoch advances and
+        // persists `latest_epoch`, marked `carried_forward = true`.
+        indexer
+            .submit_dkg_output(Epoch::new(1), output0.clone())
+            .unwrap();
+        // Repeated replay at epoch 1 is a no-op and keeps `carried_forward = true`.
+        indexer
+            .submit_dkg_output(Epoch::new(1), output0.clone())
+            .unwrap();
+        let persisted = load_dkg_output_state(&path, NZU32!(4))
+            .unwrap()
+            .expect("carried-forward epoch-1 checkpoint persisted");
+        assert_eq!(persisted.epoch, Epoch::new(1));
+        assert_eq!(persisted.output, output0);
+        assert!(persisted.carried_forward);
+
+        // Even after restart, a distinct reshared output for epoch 1 replaces
+        // the carried-forward checkpoint and clears `carried_forward`.
+        let restarted = Indexer::new_from_persisted(persisted, NZU32!(4))
+            .with_dkg_output_state_dir(path.clone());
+        restarted
+            .submit_dkg_output(Epoch::new(1), output1.clone())
+            .unwrap();
+        let persisted_after = load_dkg_output_state(&path, NZU32!(4))
+            .unwrap()
+            .expect("reshared epoch-1 checkpoint persisted");
+        assert_eq!(persisted_after.epoch, Epoch::new(1));
+        assert_eq!(persisted_after.output, output1);
+        assert!(!persisted_after.carried_forward);
+
+        // Once a fresh reshared output is installed for epoch 1, conflicting
+        // outputs (including replaying output0) are rejected.
+        assert_eq!(
+            restarted.submit_dkg_output(Epoch::new(1), output0),
+            Err("conflicting DKG output for current epoch")
+        );
+        assert_eq!(
+            restarted.submit_dkg_output(Epoch::new(1), output_conflict),
+            Err("conflicting DKG output for current epoch")
+        );
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn load_dkg_output_state_supports_legacy_format_and_rejects_corrupt_headers() {
+        let path =
+            std::env::temp_dir().join(format!("coins-indexer-dkg-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let output0 = output_with_players(41, 100);
+
+        // Legacy v1 format: [epoch_be][output]
+        let mut legacy = 3u64.to_be_bytes().to_vec();
+        legacy.extend_from_slice(output0.encode().as_ref());
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), &legacy).unwrap();
+        let loaded = load_dkg_output_state(&path, NZU32!(4))
+            .unwrap()
+            .expect("legacy state");
+        assert_eq!(loaded.epoch, Epoch::new(3));
+        assert_eq!(loaded.output, output0);
+        assert!(!loaded.carried_forward);
+
+        // Truncated v2 header
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), DKG_OUTPUT_STATE_MAGIC).unwrap();
+        assert!(load_dkg_output_state(&path, NZU32!(4)).is_err());
+
+        // Invalid carried_forward byte in v2 header
+        let mut bad_flag = DKG_OUTPUT_STATE_MAGIC.to_vec();
+        bad_flag.extend_from_slice(&3u64.to_be_bytes());
+        bad_flag.push(2);
+        bad_flag.extend_from_slice(output0.encode().as_ref());
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), &bad_flag).unwrap();
+        assert!(load_dkg_output_state(&path, NZU32!(4)).is_err());
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn upload_verification_concurrency_is_bounded() {
+        let schemes = schemes();
+        let indexer = Arc::new(Indexer::new(*schemes[0].identity(), NZU32!(4)));
+        let held = indexer
+            .verify_slots
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_VERIFICATIONS as u32)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seed_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            notarization_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            finalization_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            dkg_output_upload(AxumState(Arc::clone(&indexer)), Path(0), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        drop(held);
     }
 }

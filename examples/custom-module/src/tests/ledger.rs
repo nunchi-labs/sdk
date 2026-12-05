@@ -1,5 +1,9 @@
 use super::MemoryState;
-use crate::{CustomLedger, CustomOperation, Transaction};
+use crate::{
+    CustomAccountGenesis, CustomError, CustomGenesis, CustomLedger, CustomOperation, Transaction,
+};
+use commonware_codec::{Encode, MaxEncodeSize};
+use commonware_formatting::hex;
 use nunchi_common::{Address, MultisigPolicy, NoopEventSink};
 use nunchi_crypto::PrivateKey;
 
@@ -50,4 +54,59 @@ fn ledger_rejects_multisig_authorization_for_another_account() {
         assert_eq!(ledger.value(&victim).await.unwrap(), None);
         assert_eq!(ledger.nonce(&victim).await.unwrap(), 0);
     });
+}
+
+#[test]
+fn apply_genesis_is_atomic_and_rejects_duplicates() {
+    let mut state = MemoryState::default();
+    futures::executor::block_on(async {
+        let alice = Address::external(&PrivateKey::ed25519_from_seed(1).public_key());
+        let alice_hex = hex(&alice.encode());
+
+        let mut ledger = CustomLedger::new(&mut state);
+        let duplicate = CustomGenesis {
+            accounts: vec![
+                CustomAccountGenesis {
+                    account: alice_hex.clone(),
+                    value: 1,
+                },
+                CustomAccountGenesis {
+                    account: alice_hex.clone(),
+                    value: 2,
+                },
+            ],
+        };
+        assert!(matches!(
+            ledger.apply_genesis(&duplicate).await,
+            Err(CustomError::InvalidGenesis(_))
+        ));
+        assert_eq!(ledger.value(&alice).await.unwrap(), None);
+
+        let trailing_bad = CustomGenesis {
+            accounts: vec![
+                CustomAccountGenesis {
+                    account: alice_hex,
+                    value: 5,
+                },
+                CustomAccountGenesis {
+                    account: "not-hex".to_string(),
+                    value: 9,
+                },
+            ],
+        };
+        assert!(matches!(
+            ledger.apply_genesis(&trailing_bad).await,
+            Err(CustomError::InvalidGenesis(_))
+        ));
+        assert_eq!(ledger.value(&alice).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn operation_max_encode_size_covers_variants() {
+    assert!(
+        CustomOperation::SetValue { value: u64::MAX }.encode().len()
+            <= CustomOperation::MAX_ENCODE_SIZE
+    );
+    assert!(CustomOperation::ClearValue.encode().len() <= CustomOperation::MAX_ENCODE_SIZE);
 }

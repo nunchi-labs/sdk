@@ -32,9 +32,9 @@ use commonware_runtime::{
 };
 use commonware_utils::{ordered::Set, Hostname, N3f1, NZUsize};
 use governor::Quota;
+use nunchi_common::QmdbReader;
 use nunchi_dkg::{
-    ContinueOnUpdate, PeerConfig, Storage as DkgStorage, StorageKey, StorageProtector,
-    UpdateCallBack, MAX_SUPPORTED_MODE,
+    ContinueOnUpdate, PeerConfig, StorageKey, UpdateCallBack, MAX_SUPPORTED_MODE,
 };
 use nunchi_chain::engine::{
     default_state_prune_config, validate_state_prune_config, DEFAULT_MAX_PENDING_ACKS,
@@ -300,6 +300,14 @@ impl NodeConfig {
             }
         }
         let genesis = read_genesis(self.genesis_path.as_ref())?;
+        if self.indexer_spool_max_entries == 0
+            || self.indexer_spool_max_bytes == 0
+            || self.indexer_spool_max_payload_bytes == 0
+            || self.indexer_spool_max_payload_bytes > self.indexer_spool_max_bytes
+            || self.indexer_spool_max_age_seconds == 0
+        {
+            return Err(Error::InvalidIndexerSpoolConfig);
+        }
 
         Ok(ValidatedNodeConfig {
             config: self,
@@ -307,6 +315,7 @@ impl NodeConfig {
             dkg_storage_key,
             public_key,
             output,
+            protocol_config,
             role,
             prune_config,
             genesis,
@@ -342,6 +351,7 @@ pub(crate) struct ValidatedNodeConfig {
     dkg_storage_key: StorageKey,
     public_key: PublicKey,
     output: Output<MinSig, PublicKey>,
+    protocol_config: nunchi_dkg::DkgProtocolConfig<MinSig, PublicKey>,
     role: NodeRole,
     prune_config: PruneConfig,
     genesis: Option<ChainGenesis>,
@@ -669,6 +679,8 @@ pub enum Error {
         field: &'static str,
         source: commonware_codec::Error,
     },
+    #[error("invalid indexer spool configuration")]
+    InvalidIndexerSpoolConfig,
     #[error("failed to build RPC module: {0}")]
     RpcBuild(#[from] nunchi_rpc::RpcBuildError),
     #[error("genesis error: {0}")]
@@ -992,6 +1004,7 @@ async fn start_node(
         dkg_storage_key,
         public_key,
         output,
+        protocol_config,
         role,
         prune_config,
         genesis,
@@ -1091,17 +1104,6 @@ async fn start_node(
             metrics,
         )
     });
-    if let Some((client, metrics)) = indexer_client.clone() {
-        spawn_current_dkg_output_uploader(
-            context,
-            config.name.clone(),
-            dkg_storage_key,
-            public_key.clone(),
-            max_participants,
-            client,
-            metrics,
-        );
-    }
     let engine_config: EngineConfig<_, _, _> = EngineConfig {
         blocker: oracle.clone(),
         manager: oracle.clone(),
@@ -1125,7 +1127,7 @@ async fn start_node(
         max_block_transactions: config.max_block_transactions,
         pool_config,
         genesis,
-        indexer: indexer_client.map(|(client, _metrics)| client),
+        indexer: indexer_client.as_ref().map(|(client, _metrics)| client.clone()),
         indexer_spool_limits: indexer::SpoolLimits {
             max_entries: config.indexer_spool_max_entries,
             max_bytes: config.indexer_spool_max_bytes,
@@ -1155,6 +1157,15 @@ async fn start_node(
         state_sync,
     )
     .await?;
+    if let Some((client, metrics)) = indexer_client {
+        spawn_current_dkg_output_uploader(
+            context,
+            node_handle.stateful.clone(),
+            nunchi_chain::DkgState::new(protocol_config).expect("validated protocol_config"),
+            client,
+            metrics,
+        );
+    }
     let engine_handle = engine.start(
         pending,
         recovered,
@@ -1183,42 +1194,24 @@ async fn start_node(
 }
 
 async fn upload_current_dkg_output(
-    context: &tokio::Context,
-    node_name: &str,
-    dkg_storage_key: StorageKey,
-    public_key: PublicKey,
-    max_participants: NonZeroU32,
+    databases: &nunchi_common::QmdbDatabaseSet<tokio::Context>,
+    dkg_state: &nunchi_chain::DkgState,
     client: indexer::HttpClient,
     metrics: indexer::IndexerMetrics,
 ) {
     let started = Instant::now();
-    let storage = match DkgStorage::<_, MinSig, PublicKey>::init(
-        context.child("dkg_output_seed"),
-        node_name,
-        StorageProtector::new(dkg_storage_key),
-        NAMESPACE.to_vec(),
-        public_key,
-        max_participants,
-        MAX_SUPPORTED_MODE,
-    )
-    .await
-    {
-        Ok(storage) => storage,
+    let reader = QmdbReader::new(databases.clone());
+    let checkpoint = match dkg_state.load_checkpoint(&reader).await {
+        Ok(checkpoint) => checkpoint,
         Err(error) => {
-            warn!(%error, "failed to open DKG storage for indexer upload");
+            warn!(%error, "failed to read authenticated DKG checkpoint for indexer upload");
             metrics.dkg_upload_completed(indexer::DkgUploadStatus::Failure, started.elapsed());
             return;
         }
     };
-    let Some((epoch, state)) = storage.epoch() else {
-        metrics.dkg_upload_completed(indexer::DkgUploadStatus::NoEpoch, started.elapsed());
-        return;
-    };
+    let epoch = checkpoint.epoch;
+    let output = checkpoint.output;
     metrics.dkg_upload_last_attempt_epoch(epoch.get());
-    let Some(output) = state.output else {
-        metrics.dkg_upload_completed(indexer::DkgUploadStatus::NoOutput, started.elapsed());
-        return;
-    };
     metrics.dkg_upload_output_bytes(output.encode_size() as u64);
     match client.dkg_output_upload(epoch, output).await {
         Ok(()) => {
@@ -1235,23 +1228,19 @@ async fn upload_current_dkg_output(
 
 fn spawn_current_dkg_output_uploader(
     context: &tokio::Context,
-    node_name: String,
-    dkg_storage_key: StorageKey,
-    public_key: PublicKey,
-    max_participants: NonZeroU32,
+    stateful: commonware_glue::stateful::Mailbox<tokio::Context, crate::application::Application>,
+    dkg_state: nunchi_chain::DkgState,
     client: indexer::HttpClient,
     metrics: indexer::IndexerMetrics,
 ) {
     context
         .child("dkg_output_uploader")
         .spawn(move |context| async move {
+            let databases = stateful.subscribe_databases().await;
             loop {
                 upload_current_dkg_output(
-                    &context,
-                    &node_name,
-                    dkg_storage_key,
-                    public_key.clone(),
-                    max_participants,
+                    &databases,
+                    &dkg_state,
                     client.clone(),
                     metrics.clone(),
                 )

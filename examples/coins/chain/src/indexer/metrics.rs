@@ -470,6 +470,7 @@ impl EncodeLabelValueTrait for ProducerStatus {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum DkgUploadStatus {
     NoEpoch,

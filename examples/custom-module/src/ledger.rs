@@ -19,6 +19,8 @@ pub enum CustomError {
     },
     #[error("nonce overflow")]
     NonceOverflow,
+    #[error("invalid custom genesis: {0}")]
+    InvalidGenesis(String),
     #[error("state storage error: {0}")]
     Storage(String),
 }
