@@ -917,10 +917,15 @@ pub(crate) fn select_bounded_orders(
         // Fill count of `chosen`. The trial callback already produced it when that prefix was accepted.
         let mut chosen_fills = 0;
         let mut blocked = BTreeSet::new();
+        let mut deferred_accounts = BTreeSet::new();
         let mut next_nonce = BTreeMap::new();
         let mut deferred = Vec::new();
         for (index, tx) in remaining.iter().enumerate() {
             if blocked.contains(&tx.account_id) {
+                continue;
+            }
+            if deferred_accounts.contains(&tx.account_id) {
+                deferred.push(tx.clone());
                 continue;
             }
             if next_nonce
@@ -934,6 +939,7 @@ pub(crate) fn select_bounded_orders(
                 if next_nonce.contains_key(&tx.account_id) {
                     blocked.insert(tx.account_id.clone());
                 } else {
+                    deferred_accounts.insert(tx.account_id.clone());
                     deferred.push(tx.clone());
                 }
                 continue;
@@ -955,6 +961,7 @@ pub(crate) fn select_bounded_orders(
                 if next_nonce.contains_key(&tx.account_id) {
                     blocked.insert(tx.account_id.clone());
                 } else {
+                    deferred_accounts.insert(tx.account_id.clone());
                     deferred.push(tx.clone());
                 }
                 continue;

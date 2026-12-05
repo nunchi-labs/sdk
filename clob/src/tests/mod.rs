@@ -2971,6 +2971,63 @@ fn select_bounded_orders_matches_crossing_pair_behind_non_crossing_spam() {
 }
 
 #[test]
+fn select_bounded_orders_never_admits_gapped_nonce_after_deferring_account() {
+    let a = PrivateKey::from_seed(60);
+    let b = PrivateKey::from_seed(61);
+    let c = PrivateKey::from_seed(62);
+    let d = PrivateKey::from_seed(63);
+
+    // Case 1: max_orders = 2. `a0` is chosen, `b0` is deferred, and `b1` crosses `a0`.
+    // Selecting `[a0, b1]` would omit `b0` and fail ledger nonce checks.
+    let a0 = place_tx(&a, 0, Side::Bid, 100, 2, TimeInForce::GoodTilCancelled);
+    let b0 = place_tx(&b, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let b1 = place_tx(&b, 1, Side::Ask, 100, 2, TimeInForce::ImmediateOrCancel);
+
+    let markets = test_markets();
+    let mut sequences = BTreeMap::new();
+    sequences.insert(market(), 0);
+    let mut counter =
+        crate::actor::ProposalFillCount::new(&[], &markets, sequences.clone(), context(1)).unwrap();
+
+    let selected = crate::actor::select_bounded_orders(
+        &[a0, b0, b1],
+        |batch| counter.fill_count(batch),
+        2,
+        4,
+    );
+    assert!(
+        selected.is_empty(),
+        "must not emit a batch that skips an account's deferred earlier nonce"
+    );
+
+    // Case 2: max_orders = 3. `a0` and `d0` fill the non-filling prefix in pass 1,
+    // deferring both `b0` and `b1` (plus `c0`) so the retry pass restores `b0`, `b1`,
+    // and `c0` in contiguous nonce order.
+    let a0_low = place_tx(&a, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let d0_low = place_tx(&d, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let b0_mid = place_tx(&b, 0, Side::Bid, 50, 2, TimeInForce::GoodTilCancelled);
+    let b1_high = place_tx(&b, 1, Side::Bid, 100, 2, TimeInForce::GoodTilCancelled);
+    let c0_ask = place_tx(&c, 0, Side::Ask, 100, 2, TimeInForce::ImmediateOrCancel);
+    let mut counter =
+        crate::actor::ProposalFillCount::new(&[], &markets, sequences, context(1)).unwrap();
+
+    let selected = crate::actor::select_bounded_orders(
+        &[
+            a0_low,
+            d0_low,
+            b0_mid.clone(),
+            b1_high.clone(),
+            c0_ask.clone(),
+        ],
+        |batch| counter.fill_count(batch),
+        3,
+        4,
+    );
+    assert_eq!(selected, vec![b0_mid, b1_high, c0_ask]);
+    assert_eq!(counter.fill_count(&selected).unwrap(), 1);
+}
+
+#[test]
 fn apply_match_batch_rejects_tampered_fill_timestamp_or_height() {
     deterministic::Runner::default().start(|_| async move {
         let mut ledger = ClobLedger::new(MemoryStore::default());
