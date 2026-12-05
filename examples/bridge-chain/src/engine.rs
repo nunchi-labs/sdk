@@ -44,7 +44,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::{immutable, Identifier as ArchiveIdentifier};
 use commonware_utils::{union, NZDuration};
-use futures::{future::try_join_all, lock::Mutex as AsyncMutex};
+use futures::lock::Mutex as AsyncMutex;
 use governor::clock::Clock as GClock;
 use nunchi_bridge::{BridgeExtension, BridgeMailbox};
 use nunchi_chain::engine::*;
@@ -663,21 +663,20 @@ where
         let stateful_handle = self.stateful.start();
         let orchestrator_handle = self.orchestrator.start(votes, certificates, resolver);
 
-        match try_join_all(vec![
-            dkg_handle,
-            shards_handle,
-            marshal_handle,
-            probe_handle,
-            state_sync_handle,
-            stateful_handle,
-            orchestrator_handle,
-            self.mempool,
-            self.config.bridge_handle,
-        ])
-        .await
-        {
-            Err(e) => panic!("engine failed: {e:?}"),
-            Ok(_) => warn!("engine stopped"),
+        let mut shutdown = self.context.stopped();
+        commonware_macros::select! {
+            _ = &mut shutdown => {
+                warn!("engine stopped");
+            },
+            result = dkg_handle => panic!("dkg stopped unexpectedly: {result:?}"),
+            result = shards_handle => panic!("shards stopped unexpectedly: {result:?}"),
+            result = marshal_handle => panic!("marshal stopped unexpectedly: {result:?}"),
+            result = probe_handle => panic!("probe stopped unexpectedly: {result:?}"),
+            result = state_sync_handle => panic!("state sync resolver stopped unexpectedly: {result:?}"),
+            result = stateful_handle => panic!("stateful stopped unexpectedly: {result:?}"),
+            result = orchestrator_handle => panic!("orchestrator stopped unexpectedly: {result:?}"),
+            result = self.mempool => panic!("mempool stopped unexpectedly: {result:?}"),
+            result = self.config.bridge_handle => panic!("bridge stopped unexpectedly: {result:?}"),
         }
     }
 }

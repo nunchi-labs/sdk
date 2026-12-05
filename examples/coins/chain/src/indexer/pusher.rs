@@ -10,11 +10,55 @@ use commonware_consensus::{
     Reporter, Viewable,
 };
 use commonware_cryptography::sha256::Digest;
+use commonware_macros::select;
 use commonware_runtime::{Clock, Metrics, Spawner};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tracing::{debug, warn};
 
 const UPLOAD_ATTEMPTS: u32 = 8;
+const MAX_CONCURRENT_LIVE_UPLOADS: usize = 32;
+const MARSHAL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct LiveUploadPermit {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl LiveUploadPermit {
+    fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = in_flight.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_CONCURRENT_LIVE_UPLOADS {
+                return None;
+            }
+            match in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        in_flight: in_flight.clone(),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for LiveUploadPermit {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Uploads live seeds and certificate-bearing objects to the indexer.
 pub(crate) struct Pusher<E: Spawner + Metrics + Clock, C: Client> {
@@ -23,6 +67,7 @@ pub(crate) struct Pusher<E: Spawner + Metrics + Clock, C: Client> {
     marshal: MarshalMailbox<Scheme, crate::EngineVariant>,
     uploads: SharedState,
     metrics: IndexerMetrics,
+    in_flight_live: Arc<AtomicUsize>,
 }
 
 impl<E: Spawner + Metrics + Clock, C: Client> Clone for Pusher<E, C> {
@@ -33,6 +78,7 @@ impl<E: Spawner + Metrics + Clock, C: Client> Clone for Pusher<E, C> {
             marshal: self.marshal.clone(),
             uploads: self.uploads.clone(),
             metrics: self.metrics.clone(),
+            in_flight_live: self.in_flight_live.clone(),
         }
     }
 }
@@ -51,6 +97,7 @@ impl<E: Spawner + Metrics + Clock, C: Client> Pusher<E, C> {
             marshal,
             uploads,
             metrics,
+            in_flight_live: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -92,11 +139,16 @@ impl Drop for CertificateUploadGuard {
 
 impl<E: Spawner + Metrics + Clock, C: Client> Pusher<E, C> {
     fn spawn_seed_upload(&self, artifact: LiveUploadArtifact, seed: Seed, view: View) {
+        let Some(permit) = LiveUploadPermit::try_acquire(&self.in_flight_live) else {
+            debug!(%view, "live indexer upload concurrency cap reached; dropping seed push");
+            return;
+        };
         self.metrics.live_upload_spawned(artifact);
         self.context.child(artifact.as_str()).spawn({
             let client = self.client.clone();
             let metrics = self.metrics.clone();
             move |context| async move {
+                let _permit = permit;
                 let mut upload = metrics.start_live_upload(context, artifact);
                 let mut delay = Duration::from_millis(100);
                 for attempt in 1..=UPLOAD_ATTEMPTS {
@@ -133,6 +185,10 @@ impl<E: Spawner + Metrics + Clock, C: Client> Pusher<E, C> {
         F: Fn(C, Block) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), C::Error>> + Send,
     {
+        let Some(permit) = LiveUploadPermit::try_acquire(&self.in_flight_live) else {
+            debug!(%view, label = artifact.as_str(), "live indexer upload concurrency cap reached; relying on durable backfiller");
+            return;
+        };
         self.metrics.live_upload_spawned(artifact);
         self.context.child(artifact.as_str()).spawn({
             let client = self.client.clone();
@@ -140,13 +196,21 @@ impl<E: Spawner + Metrics + Clock, C: Client> Pusher<E, C> {
             let uploads = self.uploads.clone();
             let metrics = self.metrics.clone();
             move |context| async move {
+                let _permit = permit;
+                let sleep_context = context.child("marshal_timeout");
                 let mut upload = metrics.start_live_upload(context, artifact);
                 let mut guard = CertificateUploadGuard::new(uploads, digest);
 
                 let mut wait = upload.start_marshal_wait();
-                let coded = marshal
-                    .subscribe_by_digest(digest, DigestFallback::FetchByRound { round })
-                    .await;
+                let coded = select! {
+                    coded = marshal.subscribe_by_digest(digest, DigestFallback::FetchByRound { round }) => coded,
+                    _ = sleep_context.sleep(MARSHAL_SUBSCRIBE_TIMEOUT) => {
+                        drop(wait);
+                        upload.marshal_cancelled();
+                        warn!(%view, label = artifact.as_str(), "timed out waiting for block from marshal");
+                        return;
+                    }
+                };
                 let Ok(coded) = coded else {
                     drop(wait);
                     upload.marshal_cancelled();

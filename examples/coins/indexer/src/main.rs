@@ -33,25 +33,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_level(tracing::Level::INFO)
         .init();
 
+    let configured_output = match optional_arg(cli.output) {
+        Some(output) => {
+            let output_bytes = from_hex(&output).ok_or("invalid output hex")?;
+            let output =
+                DkgOutput::decode_cfg(output_bytes, &(cli.participants, MAX_SUPPORTED_MODE))
+                    .map_err(|_| "invalid output")?;
+            Some(output)
+        }
+        None => None,
+    };
+    let configured_identity = match optional_arg(cli.identity) {
+        Some(identity) => {
+            let identity_bytes = from_hex(&identity).ok_or("invalid identity hex")?;
+            let identity = Identity::decode(identity_bytes).map_err(|_| "invalid identity")?;
+            Some(identity)
+        }
+        None => configured_output
+            .as_ref()
+            .map(|output| *output.public().public()),
+    };
+
     let persisted_output = match cli.dkg_output_state_dir.as_deref() {
         Some(path) => load_dkg_output(path, cli.participants)?,
         None => None,
     };
     let mut indexer = match persisted_output {
-        Some((epoch, output)) => Indexer::new_from_output_at(epoch, output, cli.participants),
-        None => match optional_arg(cli.output) {
+        Some((epoch, output)) => {
+            if let Some(expected) = configured_identity {
+                if *output.public().public() != expected {
+                    return Err(
+                        "persisted DKG output identity does not match configured identity/output"
+                            .into(),
+                    );
+                }
+            }
+            Indexer::new_from_output_at(epoch, output, cli.participants)
+        }
+        None => match configured_output {
             Some(output) => {
-                let output_bytes = from_hex(&output).ok_or("invalid output hex")?;
-                let output =
-                    DkgOutput::decode_cfg(output_bytes, &(cli.participants, MAX_SUPPORTED_MODE))
-                        .map_err(|_| "invalid output")?;
                 Indexer::new_from_output_at(Epoch::new(cli.output_epoch), output, cli.participants)
             }
             None => {
-                let identity =
-                    optional_arg(cli.identity).ok_or("identity or output is required")?;
-                let identity_bytes = from_hex(&identity).ok_or("invalid identity hex")?;
-                let identity = Identity::decode(identity_bytes).map_err(|_| "invalid identity")?;
+                let identity = configured_identity.ok_or("identity or output is required")?;
                 Indexer::new(identity, cli.participants)
             }
         },

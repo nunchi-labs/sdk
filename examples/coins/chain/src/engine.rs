@@ -211,6 +211,7 @@ where
     orchestrator_mailbox: orchestrator::Mailbox<MinSig, PublicKey>,
     mempool: Mempool<Transaction>,
     clob: ClobActor,
+    applied_height: nunchi_chain::SharedAppliedHeight,
     stateful: StatefulApp<E, S>,
     stateful_mailbox: StatefulAppMailbox<E>,
     indexer_producer: Option<indexer::Producer>,
@@ -453,6 +454,10 @@ where
             );
         }
         let genesis_state = expected;
+        let genesis_target = commonware_storage::qmdb::sync::Target {
+            root: genesis_state.root,
+            range: genesis_state.range.clone(),
+        };
         let current_state_target = {
             let mut state = QmdbState::init_with_config(
                 context.child("startup_state_probe"),
@@ -474,6 +479,7 @@ where
             &finalizations_by_height,
             &finalized_blocks,
             &current_state_target,
+            &genesis_target,
             config.max_pending_acks,
         )
         .await
@@ -487,7 +493,9 @@ where
             if let Some(tip) = ArchiveStore::last_index(&finalized_blocks) {
                 let policy_floor =
                     history::policy_floor(tip, retention_policy.logical_retention);
-                let safe_floor = policy_floor.min(processed_height.get());
+                let safe_floor = policy_floor
+                    .min(processed_height.get())
+                    .min(candidate.height.get());
                 finalizations_by_height = finalizations_by_height
                     .prune(safe_floor)
                     .await
@@ -498,8 +506,9 @@ where
                     .expect("failed to startup-prune finalized blocks");
             }
             Some(candidate)
-        } else if ArchiveStore::last_index(&finalized_blocks).is_some()
-            || ArchiveStore::last_index(&finalizations_by_height).is_some()
+        } else if (ArchiveStore::last_index(&finalized_blocks).is_some()
+            || ArchiveStore::last_index(&finalizations_by_height).is_some())
+            && current_state_target != genesis_target
         {
             panic!("finalized history exists without persisted marshal processed height; rebuild or perform verified peer state sync");
         } else {
@@ -671,7 +680,7 @@ where
             clob_mailbox.clone(),
             stateful_mailbox.clone(),
             marshal_mailbox.clone(),
-            applied_height,
+            applied_height.clone(),
         );
 
         let verify_limiter_context = context.child("application_verify");
@@ -781,6 +790,7 @@ where
             orchestrator_mailbox,
             mempool,
             clob,
+            applied_height,
             stateful,
             stateful_mailbox,
             indexer_producer,
@@ -909,7 +919,7 @@ where
             .expect("startup coordinator lock poisoned")
             .resolve(&attached_target)
             .expect("attached QMDB does not exactly match one certified startup block");
-        let reader = QmdbReader::new(databases);
+        let reader = QmdbReader::new(databases.clone());
         let checkpoint = self
             .dkg_state
             .load_checkpoint(&reader)
@@ -921,6 +931,12 @@ where
             artifact.anchor_height,
         )
         .expect("authenticated DKG checkpoint does not match startup anchor height");
+        *self.applied_height.lock().await = artifact.anchor_height;
+        let clob_snapshot = ClobLedger::new(QmdbReader::new(databases))
+            .actor_snapshot()
+            .await
+            .expect("attached QMDB has invalid CLOB snapshot");
+        self.clob.restore_snapshot(clob_snapshot);
         if let Some(finalization) = self.startup_finalization.take() {
             assert_eq!(
                 finalization.proposal.payload.block(), artifact.anchor_digest,
@@ -1071,6 +1087,7 @@ async fn validate_marshal_progress_against_state<E>(
     finalizations: &FinalizationsArchive<E>,
     finalized_blocks: &BlocksArchive<E>,
     current_target: &commonware_storage::qmdb::sync::Target<commonware_storage::mmr::Family, Digest>,
+    genesis_target: &commonware_storage::qmdb::sync::Target<commonware_storage::mmr::Family, Digest>,
     max_pending_acks: NonZeroUsize,
 ) -> Option<(Height, nunchi_chain::startup::StartupCandidate)>
 where
@@ -1158,6 +1175,12 @@ where
                 },
             ));
         }
+    }
+
+    if processed_height.is_none() && current_target == genesis_target {
+        // Fresh node crashed after writing height-1 marshal history but before
+        // committing height 1 to QMDB; start cleanly from genesis and replay.
+        return None;
     }
 
     panic!(

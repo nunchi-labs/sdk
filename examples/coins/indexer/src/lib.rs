@@ -14,7 +14,7 @@ use axum::{
 };
 use commonware_codec::{Decode, DecodeExt, Encode, EncodeSize, FixedSize, Write};
 use commonware_consensus::{
-    types::{Epoch, EpochInfo, Epocher, FixedEpocher, Round, View},
+    types::{Epoch, Round, View},
     Epochable, Viewable,
 };
 use commonware_cryptography::{
@@ -30,8 +30,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::union;
 use futures::{SinkExt, StreamExt};
 use nunchi_coins_chain::{
-    Block, Finalized, Identity, Notarized, PublicKey, Scheme, Seed, BLOCKS_PER_EPOCH,
-    MAX_SUPPORTED_MODE, NAMESPACE,
+    Block, Finalized, Identity, Notarized, PublicKey, Scheme, Seed, MAX_SUPPORTED_MODE, NAMESPACE,
 };
 use serde::Serialize;
 use std::{
@@ -39,10 +38,13 @@ use std::{
     fs, io,
     num::NonZeroU32,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    Semaphore,
+};
 use tower_http::{
     cors::CorsLayer,
     services::{ServeDir, ServeFile},
@@ -60,6 +62,9 @@ const UPLOAD_PENDING: &str = "upload pending";
 const CONFLICT_SEED: &str = "conflicting seed";
 const CONFLICT_NOTARIZATION: &str = "conflicting notarization";
 const CONFLICT_FINALIZATION: &str = "conflicting finalization";
+const CONSENSUS_BROADCAST_CAPACITY: usize = 256;
+const MAX_WS_CONNECTIONS: usize = 256;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BlockCfg = (NonZeroU32, ());
 type DkgOutputCfg = (NonZeroU32, ModeVersion);
@@ -87,6 +92,7 @@ pub struct Store {
     finalization_uploads: BTreeSet<ArtifactKey>,
     finalized_height_to_key: BTreeMap<u64, ArtifactKey>,
     blocks_by_digest: BTreeMap<Digest, Block>,
+    max_observed_epoch: Epoch,
     verifier: VerifierState,
 }
 
@@ -105,6 +111,7 @@ impl Store {
             finalization_uploads: BTreeSet::new(),
             finalized_height_to_key: BTreeMap::new(),
             blocks_by_digest: BTreeMap::new(),
+            max_observed_epoch: initial_epoch,
             verifier: VerifierState::new(initial_epoch, initial_scheme, initial_output),
         }
     }
@@ -129,9 +136,20 @@ impl VerifierState {
         self.scheme.clone()
     }
 
-    fn install_output(&mut self, epoch: Epoch, output: DkgOutput) -> Result<bool, &'static str> {
+    fn install_output(
+        &mut self,
+        epoch: Epoch,
+        output: DkgOutput,
+        max_observed_epoch: Epoch,
+    ) -> Result<bool, &'static str> {
         if output.public().public() != self.scheme.identity() {
             return Err("DKG output changed the threshold identity");
+        }
+        // Prevent unauthenticated callers from latching `latest_epoch` to an
+        // arbitrary future value (such as `u64::MAX`) and locking out real epochs.
+        let max_allowed = Epoch::new(max_observed_epoch.get().saturating_add(1));
+        if epoch > max_allowed {
+            return Err("DKG output epoch is ahead of observed chain epochs");
         }
         if epoch < self.latest_epoch {
             return Ok(false);
@@ -153,9 +171,11 @@ impl VerifierState {
 pub struct Indexer {
     participants: NonZeroU32,
     dkg_output_state_dir: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
     store: Arc<RwLock<Store>>,
-    consensus_tx: broadcast::Sender<Vec<u8>>,
+    consensus_tx: broadcast::Sender<Bytes>,
     summary_tx: broadcast::Sender<SummaryEvent>,
+    ws_slots: Arc<Semaphore>,
 }
 
 impl Indexer {
@@ -181,14 +201,16 @@ impl Indexer {
         scheme: Scheme,
         output: Option<DkgOutput>,
     ) -> Self {
-        let (consensus_tx, _) = broadcast::channel(1024);
-        let (summary_tx, _) = broadcast::channel(1024);
+        let (consensus_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
+        let (summary_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
         Self {
             participants,
             dkg_output_state_dir: None,
+            persist_lock: Arc::new(Mutex::new(())),
             store: Arc::new(RwLock::new(Store::new(initial_epoch, scheme, output))),
             consensus_tx,
             summary_tx,
+            ws_slots: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         }
     }
 
@@ -208,12 +230,19 @@ impl Indexer {
     pub fn submit_dkg_output(&self, epoch: Epoch, output: DkgOutput) -> Result<(), &'static str> {
         let installed = {
             let mut store = self.store.write().unwrap();
-            store.verifier.install_output(epoch, output.clone())?
+            let observed = store.max_observed_epoch;
+            store
+                .verifier
+                .install_output(epoch, output.clone(), observed)?
         };
         if installed {
             if let Some(path) = &self.dkg_output_state_dir {
-                if let Err(error) = persist_dkg_output(path, epoch, &output) {
-                    warn!(%epoch, %error, "failed to persist DKG output");
+                let _guard = self.persist_lock.lock().unwrap();
+                let is_latest = self.store.read().unwrap().verifier.latest_epoch == epoch;
+                if is_latest {
+                    if let Err(error) = persist_dkg_output(path, epoch, &output) {
+                        warn!(%epoch, %error, "failed to persist DKG output");
+                    }
                 }
             }
         }
@@ -224,31 +253,34 @@ impl Indexer {
         let round = seed.round();
         let view = seed.view();
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(store.seeds.get(&round), &seed, CONFLICT_SEED) {
                 return outcome;
             }
-            if !store.seed_uploads.insert(round) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(seed.epoch())
         };
+        // Verify before taking any in-flight slot so forged artifacts cannot lock out honest nodes.
         if !seed.verify(&scheme) {
-            self.store.write().unwrap().seed_uploads.remove(&round);
             return Err("invalid seed signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.seed_uploads.remove(&round);
         if let Some(outcome) = stored_outcome(store.seeds.get(&round), &seed, CONFLICT_SEED) {
             return outcome;
+        }
+        if !store.seed_uploads.insert(round) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.seed_uploads.remove(&round);
+        if seed.epoch() > store.max_observed_epoch {
+            store.max_observed_epoch = seed.epoch();
         }
         store.seeds.insert(round, seed.clone());
 
         let mut data = vec![0u8; u8::SIZE + seed.encode_size()];
         data[0] = Kind::Seed as u8;
         seed.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self.summary_tx.send(SummaryEvent {
             kind: "seed",
             view: Some(view.get()),
@@ -278,12 +310,13 @@ impl Indexer {
 
     pub fn submit_notarization(&self, notarized: Notarized) -> Result<(), &'static str> {
         let view = notarized.proof.view();
-        let Some(epoch) = block_epoch(&notarized.block) else {
-            return Err("unsupported block height");
-        };
+        let epoch = notarized.proof.epoch();
+        if notarized.block.header.context.round.epoch() != epoch {
+            return Err("block epoch does not match proof epoch");
+        }
         let key = ArtifactKey { epoch, view };
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(
                 store.notarizations.get(&key),
                 &notarized,
@@ -291,28 +324,26 @@ impl Indexer {
             ) {
                 return outcome;
             }
-            if !store.notarization_uploads.insert(key) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(epoch)
         };
         if !notarized.verify(&scheme, &Sequential) {
-            self.store
-                .write()
-                .unwrap()
-                .notarization_uploads
-                .remove(&key);
             return Err("invalid notarization signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.notarization_uploads.remove(&key);
         if let Some(outcome) = stored_outcome(
             store.notarizations.get(&key),
             &notarized,
             CONFLICT_NOTARIZATION,
         ) {
             return outcome;
+        }
+        if !store.notarization_uploads.insert(key) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.notarization_uploads.remove(&key);
+        if epoch > store.max_observed_epoch {
+            store.max_observed_epoch = epoch;
         }
         store
             .blocks_by_digest
@@ -322,7 +353,7 @@ impl Indexer {
         let mut data = vec![0u8; u8::SIZE + notarized.encode_size()];
         data[0] = Kind::Notarization as u8;
         notarized.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self
             .summary_tx
             .send(SummaryEvent::from_notarized("notarization", &notarized));
@@ -349,12 +380,13 @@ impl Indexer {
 
     pub fn submit_finalization(&self, finalized: Finalized) -> Result<(), &'static str> {
         let view = finalized.proof.view();
-        let Some(epoch) = block_epoch(&finalized.block) else {
-            return Err("unsupported block height");
-        };
+        let epoch = finalized.proof.epoch();
+        if finalized.block.header.context.round.epoch() != epoch {
+            return Err("block epoch does not match proof epoch");
+        }
         let key = ArtifactKey { epoch, view };
         let scheme = {
-            let mut store = self.store.write().unwrap();
+            let store = self.store.read().unwrap();
             if let Some(outcome) = stored_outcome(
                 store.finalizations.get(&key),
                 &finalized,
@@ -362,28 +394,26 @@ impl Indexer {
             ) {
                 return outcome;
             }
-            if !store.finalization_uploads.insert(key) {
-                return Err(UPLOAD_PENDING);
-            }
             store.verifier.scheme(epoch)
         };
         if !finalized.verify(&scheme, &Sequential) {
-            self.store
-                .write()
-                .unwrap()
-                .finalization_uploads
-                .remove(&key);
             return Err("invalid finalization signature");
         }
 
         let mut store = self.store.write().unwrap();
-        store.finalization_uploads.remove(&key);
         if let Some(outcome) = stored_outcome(
             store.finalizations.get(&key),
             &finalized,
             CONFLICT_FINALIZATION,
         ) {
             return outcome;
+        }
+        if !store.finalization_uploads.insert(key) {
+            return Err(UPLOAD_PENDING);
+        }
+        store.finalization_uploads.remove(&key);
+        if epoch > store.max_observed_epoch {
+            store.max_observed_epoch = epoch;
         }
         store
             .blocks_by_digest
@@ -395,7 +425,7 @@ impl Indexer {
         let mut data = vec![0u8; u8::SIZE + finalized.encode_size()];
         data[0] = Kind::Finalization as u8;
         finalized.write(&mut data[1..].as_mut());
-        let _ = self.consensus_tx.send(data);
+        let _ = self.consensus_tx.send(Bytes::from(data));
         let _ = self
             .summary_tx
             .send(SummaryEvent::from_finalized("finalization", &finalized));
@@ -449,7 +479,7 @@ impl Indexer {
         }
     }
 
-    pub fn consensus_subscriber(&self) -> broadcast::Receiver<Vec<u8>> {
+    pub fn consensus_subscriber(&self) -> broadcast::Receiver<Bytes> {
         self.consensus_tx.subscribe()
     }
 
@@ -560,9 +590,12 @@ async fn seed_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Seed::decode(body) {
-        Ok(seed) => upload_status(indexer.submit_seed(seed)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(seed) = Seed::decode(body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tokio::task::spawn_blocking(move || indexer.submit_seed(seed)).await {
+        Ok(result) => upload_status(result),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -580,9 +613,12 @@ async fn notarization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Notarized::decode_cfg(body, &indexer.block_cfg()) {
-        Ok(notarized) => upload_status(indexer.submit_notarization(notarized)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(notarized) = Notarized::decode_cfg(body, &indexer.block_cfg()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tokio::task::spawn_blocking(move || indexer.submit_notarization(notarized)).await {
+        Ok(result) => upload_status(result),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -600,9 +636,12 @@ async fn finalization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match Finalized::decode_cfg(body, &indexer.block_cfg()) {
-        Ok(finalized) => upload_status(indexer.submit_finalization(finalized)),
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(finalized) = Finalized::decode_cfg(body, &indexer.block_cfg()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tokio::task::spawn_blocking(move || indexer.submit_finalization(finalized)).await {
+        Ok(result) => upload_status(result),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -672,14 +711,22 @@ async fn consensus_ws(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_consensus_ws(socket, indexer))
+    let Ok(permit) = indexer.ws_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.on_upgrade(move |socket| handle_consensus_ws(socket, indexer, permit))
+        .into_response()
 }
 
 async fn consensus_summary_ws(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_consensus_summary_ws(socket, indexer))
+    let Ok(permit) = indexer.ws_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.on_upgrade(move |socket| handle_consensus_summary_ws(socket, indexer, permit))
+        .into_response()
 }
 
 async fn consensus_summary_latest(
@@ -691,7 +738,11 @@ async fn consensus_summary_latest(
     }
 }
 
-async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<Indexer>) {
+async fn handle_consensus_ws(
+    socket: axum::extract::ws::WebSocket,
+    indexer: Arc<Indexer>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut consensus = indexer.consensus_subscriber();
 
@@ -705,11 +756,12 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
             message = consensus.recv() => {
                 match message {
                     Ok(data) => {
-                        if sender
-                            .send(axum::extract::ws::Message::Binary(data.into()))
-                            .await
-                            .is_err()
-                        {
+                        let sent = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Binary(data)),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -717,9 +769,11 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
                     // reconnects instead of treating the stream as gapless.
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "consensus websocket lagged");
-                        let _ = sender
-                            .send(axum::extract::ws::Message::Close(None))
-                            .await;
+                        let _ = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                     Err(RecvError::Closed) => break,
@@ -729,7 +783,11 @@ async fn handle_consensus_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<
     }
 }
 
-async fn handle_consensus_summary_ws(socket: axum::extract::ws::WebSocket, indexer: Arc<Indexer>) {
+async fn handle_consensus_summary_ws(
+    socket: axum::extract::ws::WebSocket,
+    indexer: Arc<Indexer>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut consensus = indexer.summary_subscriber();
 
@@ -746,19 +804,22 @@ async fn handle_consensus_summary_ws(socket: axum::extract::ws::WebSocket, index
                         let Ok(data) = serde_json::to_string(&event) else {
                             continue;
                         };
-                        if sender
-                            .send(axum::extract::ws::Message::Text(data.into()))
-                            .await
-                            .is_err()
-                        {
+                        let sent = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Text(data.into())),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
                             break;
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "consensus summary websocket lagged");
-                        let _ = sender
-                            .send(axum::extract::ws::Message::Close(None))
-                            .await;
+                        let _ = tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            sender.send(axum::extract::ws::Message::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                     Err(RecvError::Closed) => break,
@@ -793,14 +854,6 @@ fn parse_index(query: &str) -> Option<u64> {
     u64::decode(raw).ok()
 }
 
-fn block_epoch(block: &Block) -> Option<Epoch> {
-    block_epoch_info(block).map(|info| info.epoch())
-}
-
-fn block_epoch_info(block: &Block) -> Option<EpochInfo> {
-    FixedEpocher::new(BLOCKS_PER_EPOCH).containing(block.header.height)
-}
-
 pub fn load_dkg_output(
     path: &FsPath,
     participants: NonZeroU32,
@@ -827,7 +880,11 @@ pub fn load_dkg_output(
 fn persist_dkg_output(path: &FsPath, epoch: Epoch, output: &DkgOutput) -> io::Result<()> {
     fs::create_dir_all(path)?;
     let file = path.join(DKG_OUTPUT_STATE_FILE);
-    let tmp = path.join(format!("{DKG_OUTPUT_STATE_FILE}.tmp"));
+    let tmp = path.join(format!(
+        "{DKG_OUTPUT_STATE_FILE}.tmp.{}.{}",
+        epoch.get(),
+        std::process::id()
+    ));
     let mut bytes = epoch.get().to_be_bytes().to_vec();
     bytes.extend_from_slice(output.encode().as_ref());
     fs::write(&tmp, bytes)?;
@@ -866,6 +923,7 @@ mod tests {
     use commonware_utils::{
         non_empty, ordered::Set, range::NonEmptyRange, test_rng, N3f1, TestRng, NZU32,
     };
+    use nunchi_coins_chain::BLOCKS_PER_EPOCH;
     use nunchi_coins_chain::{dummy_genesis_parent, Context, Seedable, StateCommitment};
 
     fn schemes() -> Vec<Scheme> {
@@ -1003,6 +1061,7 @@ mod tests {
         let indexer = Indexer::new_from_output(output.clone(), NZU32!(4))
             .with_dkg_output_state_dir(path.clone());
 
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
         indexer
             .submit_dkg_output(Epoch::new(2), output.clone())
             .unwrap();
@@ -1024,7 +1083,7 @@ mod tests {
         let indexer = Indexer::new(*schemes[0].identity(), NZU32!(4));
         let finalized = finalized(&schemes, 0, 1, 1);
         let key = ArtifactKey {
-            epoch: block_epoch(&finalized.block).expect("block epoch"),
+            epoch: finalized.proof.epoch(),
             view: finalized.proof.view(),
         };
         indexer
@@ -1097,5 +1156,40 @@ mod tests {
             "server did not finish the websocket close handshake"
         );
         server.abort();
+    }
+
+    #[test]
+    fn custom_epoch_length_finalizations_key_by_proof_epoch_without_conflict() {
+        let schemes = schemes();
+        let indexer = Indexer::new(*schemes[0].identity(), NZU32!(4));
+        // Both heights (1 and 10) fall inside the old hardcoded 200_000-block epoch 0,
+        // and both reuse view 1 after an epoch transition.
+        let epoch0 = finalized(&schemes, 0, 1, 1);
+        let epoch1 = finalized(&schemes, 1, 1, 10);
+
+        indexer.submit_finalization(epoch0).unwrap();
+        indexer.submit_finalization(epoch1).unwrap();
+        assert_eq!(indexer.store.read().unwrap().finalizations.len(), 2);
+    }
+
+    #[test]
+    fn far_future_dkg_output_epoch_cannot_lock_out_indexer() {
+        let output = output(31);
+        let indexer = Indexer::new_from_output(output.clone(), NZU32!(4));
+
+        let err = indexer
+            .submit_dkg_output(Epoch::new(u64::MAX), output.clone())
+            .unwrap_err();
+        assert_eq!(err, "DKG output epoch is ahead of observed chain epochs");
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.latest_epoch,
+            Epoch::zero()
+        );
+        // Immediate next epoch (observed + 1) is still accepted.
+        indexer.submit_dkg_output(Epoch::new(1), output).unwrap();
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.latest_epoch,
+            Epoch::new(1)
+        );
     }
 }

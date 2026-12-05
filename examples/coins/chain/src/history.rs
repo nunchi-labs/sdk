@@ -192,15 +192,21 @@ where
 
     let marker_status = if marker_existed {
         validate_marker(context, &partitions.metadata).await?;
-        let archives_empty = finalizations.first_index().is_none() && blocks.first_index().is_none();
-        let all_lazy = archive_existed.iter().all(|exists| !exists);
-        if !(archive_existed.iter().all(|exists| *exists) || archives_empty && all_lazy) {
-            let partition = partitions
-                .archives()
-                .into_iter()
-                .zip(archive_existed)
-                .find_map(|(partition, exists)| (!exists).then_some(partition))
-                .expect("at least one marked archive partition is missing");
+        let [fk, fv, bk, bv] = archive_existed;
+        let finalizations_valid = (fk && fv) || (finalizations.first_index().is_none() && !fk && !fv);
+        let blocks_valid = (bk && bv) || (blocks.first_index().is_none() && !bk && !bv);
+        if !(finalizations_valid && blocks_valid) {
+            let partition = if !finalizations_valid {
+                if !fk {
+                    partitions.finalizations_key.as_str()
+                } else {
+                    partitions.finalizations_value.as_str()
+                }
+            } else if !bk {
+                partitions.blocks_key.as_str()
+            } else {
+                partitions.blocks_value.as_str()
+            };
             return Err(HistoryError::MarkedPartitionMissing {
                 partition: partition.to_string(),
             });

@@ -158,7 +158,15 @@ impl State {
             self.sync_metrics();
             return None;
         }
-        if self.is_uploaded(&entry.digest) || self.queued(&entry.digest) {
+        if self.is_uploaded(&entry.digest) {
+            if self.queued.is_empty() {
+                self.acked_through = self.acked_through.max(entry.height);
+                self.prune();
+            }
+            self.sync_metrics();
+            return None;
+        }
+        if self.queued(&entry.digest) {
             self.sync_metrics();
             return None;
         }
@@ -222,8 +230,15 @@ impl State {
             .filter(|(_, (queued_position, _, _, _))| *queued_position <= position)
             .map(|(digest, (_, height, bytes, _))| (*digest, *height, *bytes))
             .collect();
-        for (digest, _, _) in &expired {
+        let mut max_expired_height = 0u64;
+        for (digest, height, _) in &expired {
+            max_expired_height = max_expired_height.max(*height);
             self.finish_queued(digest);
+        }
+        if max_expired_height > 0 && self.queued.is_empty() {
+            self.acked_through = self.acked_through.max(max_expired_height);
+            self.prune();
+            self.sync_metrics();
         }
         expired
     }
@@ -681,5 +696,20 @@ mod tests {
             ));
             assert!(encoded.contains("indexer_shared_prune_total{reason=\"pruned\"} 1"));
         });
+    }
+
+    #[test]
+    fn live_uploaded_entries_prune_when_spool_is_empty() {
+        let mut state = State::new();
+        for height in 1..=10u64 {
+            let b = block(height, height, &height.to_be_bytes());
+            let d = b.digest();
+            state.start_certificate_upload(d);
+            state.finish_certificate_upload(&d, Some(height));
+            // Producer observes the finalized block already uploaded by live pusher.
+            assert!(state.record(&b).is_none());
+        }
+        // Only the latest height stays in `uploaded`; earlier heights are pruned.
+        assert!(state.uploaded.len() <= 1);
     }
 }
