@@ -1,6 +1,7 @@
 use crate::{
     IntervalKey, NamespaceId, OracleDB, OracleOperation, OracleRecord, RecordId, Transaction,
-    MAX_PAYLOAD_SIZE, MAX_PROOF_SIZE, MAX_QUERY_INTERVALS, MAX_RECORDS_PER_BUCKET,
+    MAX_PAYLOAD_SIZE, MAX_PROOF_SIZE, MAX_QUERY_INTERVALS, MAX_QUERY_RECORDS,
+    MAX_RECORDS_PER_BUCKET,
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{Hasher, Sha256};
@@ -92,6 +93,7 @@ impl<D: OracleDB> OracleLedger<D> {
             });
         }
 
+        let next_nonce = expected.checked_add(1).ok_or(OracleError::NonceOverflow)?;
         self.apply_operation(
             &tx.account_id,
             tx.payload.nonce,
@@ -99,7 +101,6 @@ impl<D: OracleDB> OracleLedger<D> {
             context,
         )
         .await?;
-        let next_nonce = expected.checked_add(1).ok_or(OracleError::NonceOverflow)?;
         self.db.set_nonce(&tx.account_id, next_nonce);
         Ok(())
     }
@@ -189,9 +190,10 @@ impl<D: OracleDB> OracleLedger<D> {
 
         let mut namespace_records = self.db.namespace_index(namespace, interval).await?;
         let mut writer_records = self.db.writer_index(signer, interval).await?;
-        if namespace_records.len() == MAX_RECORDS_PER_BUCKET
-            || writer_records.len() == MAX_RECORDS_PER_BUCKET
-        {
+        // Only the writer's own bucket gates admission so permissionless spam
+        // in a shared namespace cannot prevent honest writers from persisting
+        // records and updating their writer index.
+        if writer_records.len() == MAX_RECORDS_PER_BUCKET {
             return Err(OracleError::IndexFull);
         }
 
@@ -208,9 +210,11 @@ impl<D: OracleDB> OracleLedger<D> {
         };
         self.db.set_record(&record);
 
-        namespace_records.push(id);
-        self.db
-            .set_namespace_index(namespace, interval, &namespace_records);
+        if namespace_records.len() < MAX_RECORDS_PER_BUCKET {
+            namespace_records.push(id);
+            self.db
+                .set_namespace_index(namespace, interval, &namespace_records);
+        }
 
         writer_records.push(id);
         self.db.set_writer_index(signer, interval, &writer_records);
@@ -222,6 +226,11 @@ impl<D: OracleDB> OracleLedger<D> {
         ids: Vec<RecordId>,
         records: &mut Vec<OracleRecord>,
     ) -> Result<(), OracleError> {
+        if records.len().saturating_add(ids.len()) > MAX_QUERY_RECORDS {
+            return Err(OracleError::InvalidQuery(
+                "query exceeds maximum record limit",
+            ));
+        }
         for id in ids {
             let record = self
                 .db
@@ -236,7 +245,7 @@ impl<D: OracleDB> OracleLedger<D> {
 
 fn authorization_is_bound(tx: &Transaction) -> bool {
     match &tx.authorization {
-        Authorization::Single { .. } => true,
+        Authorization::Single { signer, .. } => Address::external(signer) == tx.account_id,
         Authorization::Multisig { policy, .. } => Address::multisig(policy) == tx.account_id,
     }
 }

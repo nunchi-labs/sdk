@@ -686,3 +686,182 @@ fn remove_unknown_validator_is_rejected() {
         );
     });
 }
+
+#[test]
+fn removing_last_validator_is_rejected_and_preserves_registry() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let mut ledger = AuthorityLedger::new(MemoryState::default());
+        let owner = PrivateKey::ed25519_from_seed(1);
+        let sole_validator = validator(1);
+        let policy = MultisigPolicy::new(1, vec![owner.public_key()]).unwrap();
+        submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Configure {
+                policy,
+                initial_validators: vec![sole_validator.clone()],
+                epoch: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+
+        let change = RegistryChange::RemoveValidator {
+            validator: sole_validator.clone(),
+        };
+        let proposal = crate::proposal_id(&change, 1);
+        submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Propose {
+                change,
+                effective_epoch: 1,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let err = submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Execute { proposal },
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, AuthorityError::InvalidPolicy);
+        assert_eq!(
+            ledger.validator(&sole_validator).await.unwrap().unwrap().removed_from,
+            None
+        );
+    });
+}
+
+#[test]
+fn readding_validator_before_scheduled_removal_takes_effect_is_rejected() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let (mut ledger, owners, validators) = configured().await;
+        let target = validators[0].clone();
+
+        // Schedule removal at effective_epoch = 4 -> removed_from = 5.
+        let remove = RegistryChange::RemoveValidator {
+            validator: target.clone(),
+        };
+        let remove_id = crate::proposal_id(&remove, 4);
+        submit(
+            &mut ledger,
+            &owners[0],
+            AuthorityOperation::Propose {
+                change: remove,
+                effective_epoch: 4,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        submit(
+            &mut ledger,
+            &owners[1],
+            AuthorityOperation::Approve {
+                proposal: remove_id,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        submit(
+            &mut ledger,
+            &owners[2],
+            AuthorityOperation::Execute {
+                proposal: remove_id,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+
+        // Attempt to re-add at effective_epoch = 6 while current_epoch = 2 (< removed_from 5).
+        let readd = RegistryChange::AddValidator {
+            validator: target.clone(),
+        };
+        let readd_id = crate::proposal_id(&readd, 6);
+        submit(
+            &mut ledger,
+            &owners[0],
+            AuthorityOperation::Propose {
+                change: readd,
+                effective_epoch: 6,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        submit(
+            &mut ledger,
+            &owners[1],
+            AuthorityOperation::Approve { proposal: readd_id },
+            2,
+        )
+        .await
+        .unwrap();
+        let err = submit(
+            &mut ledger,
+            &owners[2],
+            AuthorityOperation::Execute { proposal: readd_id },
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            AuthorityError::ValidatorAlreadyActive(Box::new(target.clone()))
+        );
+
+        // Once current_epoch reaches 5 (removal has taken effect), re-adding succeeds.
+        submit(
+            &mut ledger,
+            &owners[2],
+            AuthorityOperation::Execute { proposal: readd_id },
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger.validator(&target).await.unwrap().unwrap().player_from,
+            7
+        );
+    });
+}
+
+#[test]
+fn policy_owner_cap_and_nonce_overflow_are_enforced() {
+    let too_many_owners: Vec<_> = (0..=nunchi_common::MAX_MULTISIG_SIGNERS as u64)
+        .map(|seed| PrivateKey::ed25519_from_seed(seed + 100).public_key())
+        .collect();
+    assert!(MultisigPolicy::new(1, too_many_owners).is_none());
+
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let mut ledger = AuthorityLedger::new(MemoryState::default());
+        let owner = PrivateKey::ed25519_from_seed(1);
+        let policy = MultisigPolicy::new(1, vec![owner.public_key()]).unwrap();
+        let mut db = ledger.into_inner();
+        db.set_nonce(&owner.public_key(), u64::MAX);
+        ledger = AuthorityLedger::new(db);
+
+        let err = submit(
+            &mut ledger,
+            &owner,
+            AuthorityOperation::Configure {
+                policy,
+                initial_validators: vec![validator(1)],
+                epoch: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, AuthorityError::NonceOverflow);
+        assert!(ledger.policy().await.unwrap().is_none());
+    });
+}

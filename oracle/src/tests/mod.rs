@@ -367,3 +367,115 @@ fn append_rejects_multisig_for_another_account() {
             .is_empty());
     });
 }
+
+#[test]
+fn single_authorization_cannot_impersonate_another_account() {
+    run_test(|| async {
+        let attacker = PrivateKey::from_seed(2);
+        let victim = Address::external(&PrivateKey::from_seed(3).public_key());
+        let mut tx = append_tx(&attacker, 0, namespace(), 1, b"spoofed".to_vec());
+        tx.account_id = victim.clone();
+
+        let mut ledger = OracleLedger::new(MemoryStore::default());
+        let err = ledger
+            .apply_transaction(&tx, context(1_000))
+            .await
+            .unwrap_err();
+        assert_eq!(err, OracleError::UnsupportedAuthorization);
+        assert!(ledger
+            .records_by_writer(&victim, IntervalKey::new(1), IntervalKey::new(1))
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}
+
+#[test]
+fn nonce_overflow_precedes_record_write() {
+    run_test(|| async {
+        let writer = PrivateKey::from_seed(2);
+        let writer_addr = Address::external(&writer.public_key());
+        let mut store = MemoryStore::default();
+        store.set_nonce(&writer_addr, u64::MAX);
+        let mut ledger = OracleLedger::new(store);
+
+        let tx = append_tx(&writer, u64::MAX, namespace(), 1, b"overflow".to_vec());
+        let err = ledger
+            .apply_transaction(&tx, context(1_000))
+            .await
+            .unwrap_err();
+        assert_eq!(err, OracleError::NonceOverflow);
+        assert!(ledger
+            .records_by_writer(&writer_addr, IntervalKey::new(1), IntervalKey::new(1))
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}
+
+#[test]
+fn namespace_saturation_does_not_block_other_writers_and_query_is_bounded() {
+    run_test(|| async {
+        let spammer = PrivateKey::from_seed(10);
+        let honest = PrivateKey::from_seed(11);
+        let honest_addr = Address::external(&honest.public_key());
+        let mut ledger = OracleLedger::new(MemoryStore::default());
+
+        // Fill the shared namespace bucket completely with spammer records.
+        for nonce in 0..crate::MAX_RECORDS_PER_BUCKET as u64 {
+            ledger
+                .apply_transaction(
+                    &append_tx(&spammer, nonce, namespace(), 1, vec![1]),
+                    context(1_000),
+                )
+                .await
+                .unwrap();
+        }
+        // Spammer's own bucket is now full.
+        assert_eq!(
+            ledger
+                .apply_transaction(
+                    &append_tx(
+                        &spammer,
+                        crate::MAX_RECORDS_PER_BUCKET as u64,
+                        namespace(),
+                        1,
+                        vec![1],
+                    ),
+                    context(1_000),
+                )
+                .await
+                .unwrap_err(),
+            OracleError::IndexFull
+        );
+
+        // Honest writer can still persist its record and query by writer.
+        ledger
+            .apply_transaction(
+                &append_tx(&honest, 0, namespace(), 1, b"honest".to_vec()),
+                context(2_000),
+            )
+            .await
+            .unwrap();
+        let records = ledger
+            .records_by_writer(&honest_addr, IntervalKey::new(1), IntervalKey::new(1))
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, b"honest");
+
+        // Spanning two buckets whose combined record count exceeds MAX_QUERY_RECORDS fails.
+        ledger
+            .apply_transaction(
+                &append_tx(&honest, 1, namespace(), 2, b"second-bucket".to_vec()),
+                context(3_000),
+            )
+            .await
+            .unwrap();
+        let err = ledger
+            .records_by_namespace(&namespace(), IntervalKey::new(1), IntervalKey::new(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OracleError::InvalidQuery(_)));
+    });
+}

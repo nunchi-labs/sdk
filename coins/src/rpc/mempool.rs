@@ -1,5 +1,6 @@
 //! Transaction ingress and status RPC methods, backed by a `nunchi-mempool`.
 
+use commonware_codec::{FixedSize, MaxEncodeSize};
 use commonware_cryptography::sha256::Digest;
 use jsonrpsee::{
     core::{async_trait, RegisterMethodError, RpcResult},
@@ -11,6 +12,19 @@ use nunchi_rpc::{decode_hex, encode_hex, invalid_params, module_error, RpcRouter
 use serde::{Deserialize, Serialize};
 
 use crate::Transaction;
+
+/// Maximum number of transactions accepted in one `coins.submit_transactions` batch.
+pub const MAX_SUBMIT_BATCH_SIZE: usize = 1024;
+
+const MAX_TRANSACTION_HEX_LEN: usize = 2 + Transaction::MAX_ENCODE_SIZE * 2;
+const MAX_DIGEST_HEX_LEN: usize = 2 + Digest::SIZE * 2;
+
+fn decode_transaction_hex(raw: &str) -> RpcResult<Transaction> {
+    if raw.trim().len() > MAX_TRANSACTION_HEX_LEN {
+        return Err(invalid_params("coin transaction exceeds maximum encoded size"));
+    }
+    decode_hex(raw, "coin transaction")
+}
 
 /// Mempool ingress required by the coin RPC server's write surface.
 #[async_trait]
@@ -86,7 +100,7 @@ where
         &self,
         transaction: String,
     ) -> RpcResult<SubmitTransactionResponse> {
-        let transaction: Transaction = decode_hex(&transaction, "coin transaction")?;
+        let transaction = decode_transaction_hex(&transaction)?;
         let hash = self
             .ingress
             .submit(transaction)
@@ -101,10 +115,16 @@ where
         &self,
         transactions: Vec<String>,
     ) -> RpcResult<SubmitTransactionsResponse> {
+        if transactions.len() > MAX_SUBMIT_BATCH_SIZE {
+            return Err(invalid_params(format!(
+                "batch contains {} transactions, maximum is {MAX_SUBMIT_BATCH_SIZE}",
+                transactions.len()
+            )));
+        }
         let mut decoded = Vec::with_capacity(transactions.len());
         let mut results = vec![None; transactions.len()];
         for (index, transaction) in transactions.into_iter().enumerate() {
-            match decode_hex::<Transaction>(&transaction, "coin transaction") {
+            match decode_transaction_hex(&transaction) {
                 Ok(transaction) => decoded.push((index, transaction)),
                 Err(error) => {
                     results[index] = Some(SubmitTransactionResult::err(error.to_string()))
@@ -134,6 +154,9 @@ where
     }
 
     async fn transaction_status(&self, hash: String) -> RpcResult<TransactionStatusResponse> {
+        if hash.trim().len() > MAX_DIGEST_HEX_LEN {
+            return Err(invalid_params("transaction hash exceeds expected length"));
+        }
         let digest: Digest = decode_hex(&hash, "transaction hash")?;
         let status = self.ingress.status(digest).await;
         Ok(TransactionStatusResponse::new(encode_hex(&digest), status))

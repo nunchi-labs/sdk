@@ -10,6 +10,8 @@ pub const MAX_PROOF_SIZE: usize = 16 * 1024;
 pub const MAX_RECORDS_PER_BUCKET: usize = 1024;
 /// Maximum interval buckets a helper query will read in one call.
 pub const MAX_QUERY_INTERVALS: u64 = 1024;
+/// Maximum total records returned by one helper query across all buckets.
+pub const MAX_QUERY_RECORDS: usize = 1024;
 
 /// Opaque namespace chosen by writers and consuming modules.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

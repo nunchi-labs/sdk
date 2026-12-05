@@ -2,6 +2,7 @@ use super::{address, ledger};
 use crate::{
     AccessControlDB, AccessControlError, AccessControlOperation, RoleId, ScopeId, Transaction,
 };
+use commonware_codec::{Encode, MaxEncodeSize};
 use commonware_runtime::{deterministic, Runner as _};
 use nunchi_common::Address;
 use nunchi_crypto::PrivateKey;
@@ -178,4 +179,47 @@ fn nonce_overflow_precedes_mutation() {
         );
         assert!(!ledger.has_role(&member, &scope, WRITER).await.unwrap());
     });
+}
+
+#[test]
+fn multisig_rejection_precedes_signature_verification() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let alice = PrivateKey::ed25519_from_seed(1);
+        let bob = PrivateKey::ed25519_from_seed(2);
+        let policy =
+            nunchi_common::MultisigPolicy::new(2, vec![alice.public_key(), bob.public_key()])
+                .unwrap();
+        let wrong_owner = address(&PrivateKey::ed25519_from_seed(9));
+        let scope = ScopeId::module(b"example");
+        let member = address(&PrivateKey::ed25519_from_seed(3));
+
+        // Signature/policy binding is invalid, yet multisig must still be
+        // rejected before running signature verification.
+        let tx = Transaction::sign_multisig(
+            wrong_owner,
+            policy,
+            &[&alice],
+            0,
+            grant(scope, WRITER, member),
+        );
+        assert_eq!(
+            ledger.apply_transaction(&tx).await,
+            Err(AccessControlError::UnsupportedAuthorization)
+        );
+    });
+}
+
+#[test]
+fn operation_max_encode_size_covers_encoded_variants() {
+    let scope = ScopeId::module(b"example");
+    let member = address(&PrivateKey::ed25519_from_seed(3));
+    let grant_op = grant(scope, WRITER, member.clone());
+    let revoke_op = AccessControlOperation::RevokeRole {
+        scope,
+        role: WRITER,
+        account: member,
+    };
+    assert!(grant_op.encode().len() <= AccessControlOperation::MAX_ENCODE_SIZE);
+    assert!(revoke_op.encode().len() <= AccessControlOperation::MAX_ENCODE_SIZE);
 }

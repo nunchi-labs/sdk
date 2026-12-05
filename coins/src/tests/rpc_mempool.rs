@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use commonware_codec::MaxEncodeSize;
 use commonware_runtime::Runner as _;
 use nunchi_mempool::DropReason;
 use nunchi_rpc::{encode_hex, RpcRouter};
@@ -187,5 +188,35 @@ fn transaction_status_reports_lifecycle() {
             .expect("status response");
         assert_eq!(response.status, "unknown");
         assert_eq!(response.height, None);
+    });
+}
+
+#[test]
+fn submit_transactions_rejects_oversized_batch_and_oversized_hex() {
+    commonware_runtime::deterministic::Runner::default().start(|_| async move {
+        let ingress = MockIngress::default();
+        let module = module(ingress);
+
+        let oversized_batch = vec!["0x00".to_string(); crate::rpc::MAX_SUBMIT_BATCH_SIZE + 1];
+        let mut params = jsonrpsee::core::params::ObjectParams::new();
+        params
+            .insert("transactions", oversized_batch)
+            .expect("serialize batch");
+        let err = module
+            .call::<_, SubmitTransactionsResponse>("coins.submit_transactions", params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum"));
+
+        let oversized_hex = format!("0x{}", "ab".repeat(crate::Transaction::MAX_ENCODE_SIZE + 1));
+        let mut single_params = jsonrpsee::core::params::ObjectParams::new();
+        single_params
+            .insert("transaction", oversized_hex)
+            .expect("serialize tx");
+        let err = module
+            .call::<_, SubmitTransactionResponse>("coins.submit_transaction", single_params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum encoded size"));
     });
 }

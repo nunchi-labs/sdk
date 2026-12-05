@@ -20,7 +20,10 @@ pub struct MultisigPolicy {
 impl MultisigPolicy {
     pub fn new(threshold: u16, owners: Vec<OwnerId>) -> Option<Self> {
         let owners = sorted_unique(owners)?;
-        if threshold == 0 || threshold as usize > owners.len() {
+        if threshold == 0
+            || threshold as usize > owners.len()
+            || owners.len() > MAX_MULTISIG_SIGNERS
+        {
             return None;
         }
         Some(Self { owners, threshold })

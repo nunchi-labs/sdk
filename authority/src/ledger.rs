@@ -1,11 +1,11 @@
 use crate::{
     types::{normalize, sorted_unique, OwnerId},
     AuthorityDB, AuthorityOperation, EpochNumber, EpochRegistry, MultisigPolicy, Proposal,
-    ProposalId, RegistryChange, Transaction, ValidatorId, ValidatorSchedule,
+    ProposalId, RegistryChange, Transaction, ValidatorId, ValidatorSchedule, MAX_VALIDATORS,
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{Hasher, Sha256};
-use nunchi_common::Authorization;
+use nunchi_common::{Authorization, MAX_MULTISIG_SIGNERS};
 use nunchi_crypto::SignatureError;
 use thiserror::Error;
 
@@ -105,11 +105,11 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
             });
         }
 
-        self.apply_operation(signer, &tx.payload.operation, current_epoch)
-            .await?;
         let next_nonce = expected
             .checked_add(1)
             .ok_or(AuthorityError::NonceOverflow)?;
+        self.apply_operation(signer, &tx.payload.operation, current_epoch)
+            .await?;
         self.db.set_nonce(signer, next_nonce);
         Ok(())
     }
@@ -138,13 +138,20 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
 
     pub(crate) async fn seed_genesis(
         &mut self,
-        policy: MultisigPolicy,
+        mut policy: MultisigPolicy,
         initial_validators: Vec<ValidatorId>,
         epoch: EpochNumber,
     ) -> Result<(), AuthorityError> {
+        policy.owners = sorted_unique(policy.owners).ok_or(AuthorityError::InvalidPolicy)?;
+        if policy.threshold == 0
+            || policy.threshold as usize > policy.owners.len()
+            || policy.owners.len() > MAX_MULTISIG_SIGNERS
+        {
+            return Err(AuthorityError::InvalidPolicy);
+        }
         let initial_validators =
             sorted_unique(initial_validators).ok_or(AuthorityError::InvalidPolicy)?;
-        if initial_validators.is_empty() {
+        if initial_validators.is_empty() || initial_validators.len() > MAX_VALIDATORS {
             return Err(AuthorityError::InvalidPolicy);
         }
 
@@ -227,7 +234,10 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
         }
         check_epoch_window(epoch, current_epoch)?;
         policy.owners = sorted_unique(policy.owners).ok_or(AuthorityError::InvalidPolicy)?;
-        if policy.threshold == 0 || policy.threshold as usize > policy.owners.len() {
+        if policy.threshold == 0
+            || policy.threshold as usize > policy.owners.len()
+            || policy.owners.len() > MAX_MULTISIG_SIGNERS
+        {
             return Err(AuthorityError::InvalidPolicy);
         }
         if !policy.owners.contains(signer) {
@@ -235,7 +245,7 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
         }
         let initial_validators =
             sorted_unique(initial_validators).ok_or(AuthorityError::InvalidPolicy)?;
-        if initial_validators.is_empty() {
+        if initial_validators.is_empty() || initial_validators.len() > MAX_VALIDATORS {
             return Err(AuthorityError::InvalidPolicy);
         }
 
@@ -328,7 +338,7 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
 
         match proposal.change.clone() {
             RegistryChange::AddValidator { validator } => {
-                self.add_validator(validator, proposal.proposed_epoch)
+                self.add_validator(validator, proposal.proposed_epoch, current_epoch)
                     .await?
             }
             RegistryChange::RemoveValidator { validator } => {
@@ -358,6 +368,7 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
         &mut self,
         validator: ValidatorId,
         proposed_epoch: EpochNumber,
+        current_epoch: EpochNumber,
     ) -> Result<(), AuthorityError> {
         let player_from = proposed_epoch
             .checked_add(1)
@@ -367,16 +378,25 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
             .ok_or(AuthorityError::EpochOverflow)?;
 
         if let Some(schedule) = self.db.validator(&validator).await? {
-            let already_active = schedule
+            // Do not overwrite a validator's schedule until any scheduled
+            // removal has taken effect at both `current_epoch` and
+            // `proposed_epoch`; otherwise earlier epochs or emergency removals
+            // lose track of the active tenure.
+            let still_active = schedule
                 .removed_from
-                .is_none_or(|removed| proposed_epoch < removed);
-            if already_active {
+                .is_none_or(|removed| proposed_epoch < removed || current_epoch < removed);
+            if still_active {
                 return Err(AuthorityError::ValidatorAlreadyActive(Box::new(validator)));
             }
         }
 
         let mut validators = self.db.validator_index().await?;
-        validators.push(validator.clone());
+        if !validators.contains(&validator) {
+            if validators.len() >= MAX_VALIDATORS {
+                return Err(AuthorityError::InvalidPolicy);
+            }
+            validators.push(validator.clone());
+        }
         self.db.set_validator_index(&validators);
         self.db.set_validator(&ValidatorSchedule {
             validator,
@@ -404,6 +424,30 @@ impl<D: AuthorityDB> AuthorityLedger<D> {
             return Err(AuthorityError::UnknownValidator(Box::new(validator)));
         }
         schedule.removed_from = Some(removed_from);
+
+        // Ensure removing this validator never leaves any affected epoch with
+        // an empty player or dealer set.
+        let to = self
+            .db
+            .latest_indexed_epoch()
+            .await?
+            .map_or(removed_from, |latest| latest.max(removed_from));
+        let mut schedules = Vec::new();
+        for existing in self.db.validator_index().await? {
+            if existing == validator {
+                schedules.push(schedule.clone());
+            } else if let Some(other) = self.db.validator(&existing).await? {
+                schedules.push(other);
+            }
+        }
+        for epoch in removed_from..=to {
+            let has_player = schedules.iter().any(|item| item.is_player_at(epoch));
+            let has_dealer = schedules.iter().any(|item| item.is_dealer_at(epoch));
+            if !has_player || !has_dealer {
+                return Err(AuthorityError::InvalidPolicy);
+            }
+        }
+
         self.db.set_validator(&schedule);
         self.refresh_epochs(removed_from, removed_from).await
     }

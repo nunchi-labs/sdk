@@ -1,5 +1,5 @@
 use crate::{RoleId, ScopeId, ACCESS_CONTROL_NAMESPACE};
-use commonware_codec::{EncodeSize, Error, Read, ReadExt, Write};
+use commonware_codec::{EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use nunchi_common::{Address, Operation};
 
 #[repr(u8)]
@@ -119,6 +119,10 @@ impl EncodeSize for AccessControlOperation {
             } => scope.encode_size() + role.encode_size() + account.encode_size(),
         }
     }
+}
+
+impl MaxEncodeSize for AccessControlOperation {
+    const MAX_ENCODE_SIZE: usize = 1 + ScopeId::SIZE + RoleId::SIZE + Address::MAX_ENCODE_SIZE;
 }
 
 impl Operation for AccessControlOperation {

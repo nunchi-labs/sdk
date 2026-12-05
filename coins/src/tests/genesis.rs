@@ -371,5 +371,62 @@ fn apply_genesis_rejects_fee_token_index_out_of_range() {
             ledger.apply_genesis(&genesis).await.unwrap_err(),
             LedgerError::InvalidGenesis(_)
         ));
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        assert!(ledger.fee_config().await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn apply_genesis_is_atomic_when_later_token_allocation_fails() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let mut ledger = ledger(context).await;
+        let a = PrivateKey::ed25519_from_seed(1);
+        let b = PrivateKey::ed25519_from_seed(2);
+        let alice = address(&a);
+        let bob = address(&b);
+        let policy = MultisigPolicy::new(2, vec![a.public_key(), b.public_key()]).unwrap();
+        let multisig_addr = Address::multisig(&policy);
+
+        let genesis = CoinsGenesis {
+            account_policies: vec![AccountPolicyGenesis {
+                account_id: multisig_addr.clone(),
+                policy: MultisigPolicyGenesis {
+                    threshold: 2,
+                    signers: vec![a.public_key(), b.public_key()],
+                },
+            }],
+            tokens: vec![
+                TokenGenesis {
+                    issuer: alice.clone(),
+                    spec: spec(1_000, None),
+                    allocations: vec![],
+                },
+                TokenGenesis {
+                    issuer: alice.clone(),
+                    spec: spec(500, None),
+                    allocations: vec![AllocationGenesis {
+                        account: bob,
+                        amount: 400,
+                    }],
+                },
+            ],
+            fees: None,
+        };
+        assert_eq!(
+            ledger.apply_genesis(&genesis).await.unwrap_err(),
+            LedgerError::AllocationSumMismatch {
+                expected: 500,
+                actual: 400,
+            }
+        );
+        // No earlier policy or token writes should have leaked into the ledger.
+        assert_eq!(ledger.factory_nonce().await.unwrap(), 0);
+        assert_eq!(
+            ledger.account(&multisig_addr).await.unwrap().kind,
+            crate::AccountType::External
+        );
+        let first_coin = crate::TokenFactory::derive_coin_id(&alice, 0, &spec(1_000, None));
+        assert!(ledger.token(&first_coin).await.unwrap().is_none());
     });
 }
