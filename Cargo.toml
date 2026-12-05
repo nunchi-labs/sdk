@@ -41,7 +41,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [workspace.dependencies]
-nunchi-access-control = { version = "2026.9.0-alpha.1", path = "access-control" }
 nunchi-coins = { version = "2026.9.0-alpha.1", path = "coins" }
 nunchi-authority = { version = "2026.9.0-alpha.1", path = "authority" }
 nunchi-bridge = { version = "2026.9.0-alpha.1", path = "bridge" }
@@ -54,7 +53,6 @@ nunchi-mempool = { version = "2026.9.0-alpha.1", path = "mempool" }
 nunchi-oracle = { version = "2026.9.0-alpha.1", path = "oracle" }
 nunchi-rpc = { version = "2026.9.0-alpha.1", path = "rpc" }
 nunchi-coins-chain = { version = "2026.9.0-alpha.1", path = "examples/coins/chain" }
-nunchi-bridge-chain = { version = "2026.9.0-alpha.1", path = "examples/bridge-chain" }
 nunchi-xtask = { version = "2026.9.0-alpha.1", package = "xtask", path = "xtask" }
 commonware-actor = "2026.11.0"
 commonware-codec = "2026.11.0"
