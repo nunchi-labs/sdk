@@ -414,29 +414,31 @@ fn nonce_overflow_precedes_record_write() {
 }
 
 #[test]
-fn namespace_saturation_does_not_block_other_writers_and_query_is_bounded() {
+fn namespace_bucket_cap_prevents_unindexed_writes_and_query_is_bounded() {
     run_test(|| async {
-        let spammer = PrivateKey::from_seed(10);
-        let honest = PrivateKey::from_seed(11);
-        let honest_addr = Address::external(&honest.public_key());
+        let first_writer = PrivateKey::from_seed(10);
+        let second_writer = PrivateKey::from_seed(11);
+        let second_addr = Address::external(&second_writer.public_key());
         let mut ledger = OracleLedger::new(MemoryStore::default());
 
-        // Fill the shared namespace bucket completely with spammer records.
+        // Fill the shared (namespace, interval=1) bucket completely.
         for nonce in 0..crate::MAX_RECORDS_PER_BUCKET as u64 {
             ledger
                 .apply_transaction(
-                    &append_tx(&spammer, nonce, namespace(), 1, vec![1]),
+                    &append_tx(&first_writer, nonce, namespace(), 1, vec![1]),
                     context(1_000),
                 )
                 .await
                 .unwrap();
         }
-        // Spammer's own bucket is now full.
+
+        // Neither the original writer nor a new signer may persist hidden
+        // records past MAX_RECORDS_PER_BUCKET in the saturated bucket.
         assert_eq!(
             ledger
                 .apply_transaction(
                     &append_tx(
-                        &spammer,
+                        &first_writer,
                         crate::MAX_RECORDS_PER_BUCKET as u64,
                         namespace(),
                         1,
@@ -448,30 +450,39 @@ fn namespace_saturation_does_not_block_other_writers_and_query_is_bounded() {
                 .unwrap_err(),
             OracleError::IndexFull
         );
+        assert_eq!(
+            ledger
+                .apply_transaction(
+                    &append_tx(&second_writer, 0, namespace(), 1, b"overflow".to_vec()),
+                    context(2_000),
+                )
+                .await
+                .unwrap_err(),
+            OracleError::IndexFull
+        );
+        assert!(ledger
+            .records_by_writer(&second_addr, IntervalKey::new(1), IntervalKey::new(1))
+            .await
+            .unwrap()
+            .is_empty());
 
-        // Honest writer can still persist its record and query by writer.
+        // The rejected write did not advance second_writer's nonce, so writing
+        // to the next interval with nonce 0 succeeds.
         ledger
             .apply_transaction(
-                &append_tx(&honest, 0, namespace(), 1, b"honest".to_vec()),
-                context(2_000),
-            )
-            .await
-            .unwrap();
-        let records = ledger
-            .records_by_writer(&honest_addr, IntervalKey::new(1), IntervalKey::new(1))
-            .await
-            .unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].payload, b"honest");
-
-        // Spanning two buckets whose combined record count exceeds MAX_QUERY_RECORDS fails.
-        ledger
-            .apply_transaction(
-                &append_tx(&honest, 1, namespace(), 2, b"second-bucket".to_vec()),
+                &append_tx(&second_writer, 0, namespace(), 2, b"second-bucket".to_vec()),
                 context(3_000),
             )
             .await
             .unwrap();
+        let records = ledger
+            .records_by_writer(&second_addr, IntervalKey::new(2), IntervalKey::new(2))
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, b"second-bucket");
+
+        // Spanning two buckets whose combined record count exceeds MAX_QUERY_RECORDS fails.
         let err = ledger
             .records_by_namespace(&namespace(), IntervalKey::new(1), IntervalKey::new(2))
             .await
