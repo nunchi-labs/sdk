@@ -235,3 +235,39 @@ fn state_commit_rejects_oversized_values() {
         assert_eq!(state.get(&key).await.expect("get").expect("value"), b"ok");
     });
 }
+
+#[test]
+fn state_commit_cancellation_during_staging_preserves_db_and_overlay() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Waker};
+
+    deterministic::Runner::default().start(|context| async move {
+        let mut state = QmdbState::init(context, "state-cancel-test")
+            .await
+            .expect("init state");
+        let key = Namespace::new(b"test-ns").key(0u8, b"cancel-key");
+        state.set(key, b"pending".to_vec());
+
+        // Poll commit once and drop it if pending; whether it completed or was cancelled
+        // mid-flight, subsequent reads and commits must not panic.
+        {
+            let mut commit_fut = Box::pin(state.commit());
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            let _ = Pin::as_mut(&mut commit_fut).poll(&mut cx);
+        }
+
+        assert_eq!(
+            state.get(&key).await.expect("get after cancel").as_deref(),
+            Some(b"pending".as_slice())
+        );
+        state
+            .commit()
+            .await
+            .expect("commit after cancel should succeed");
+        assert_eq!(
+            state.get(&key).await.expect("get after commit").as_deref(),
+            Some(b"pending".as_slice())
+        );
+    });
+}

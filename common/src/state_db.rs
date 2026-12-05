@@ -332,6 +332,12 @@ impl<E: Context> QmdbState<E> {
     fn db(&self) -> &QmdbBackend<E> {
         self.db.as_ref().expect("state db")
     }
+
+    fn try_db(&self) -> Result<&QmdbBackend<E>, StateError> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| StateError::Backend("state db unavailable after failed commit".into()))
+    }
 }
 
 impl<E: Context + Spawner> StateStore for QmdbState<E> {
@@ -339,7 +345,7 @@ impl<E: Context + Spawner> StateStore for QmdbState<E> {
         if let Some(staged) = self.overlay.get(key) {
             return Ok(staged.clone());
         }
-        self.db().get(key).await.map_err(backend_err)
+        self.try_db()?.get(key).await.map_err(backend_err)
     }
 
     fn set(&mut self, key: Digest, value: Vec<u8>) {
@@ -353,45 +359,45 @@ impl<E: Context + Spawner> StateStore for QmdbState<E> {
 
 impl<E: Context + Spawner> CommitState for QmdbState<E> {
     async fn commit(&mut self) -> Result<Digest, StateError> {
-        // Reject oversized values before taking the database. `take` leaves `self.db` empty, so a
-        // later `?` would drop the only handle and the next read would panic.
+        // Reject oversized values and prepare the merkleized batch while only borrowing `self.db`
+        // and `self.overlay`, so errors or future cancellation during `stage`/`merkleize` leave
+        // both the handle and staged writes intact.
         validate_state_values(self.overlay.values())?;
-        let mut db = self.db.take().expect("state db");
-        if !self.overlay.is_empty() {
-            // Stage the write-set keys so merkleize reuses locations resolved at read time
-            // instead of re-probing the index for each mutation.
-            let overlay = std::mem::take(&mut self.overlay);
-            let keys: Vec<Digest> = overlay.keys().copied().collect();
+        let merkleized = if !self.overlay.is_empty() {
+            let db = self.try_db()?;
+            let keys: Vec<Digest> = self.overlay.keys().copied().collect();
             let key_refs: Vec<&Digest> = keys.iter().collect();
-            let staged = match db.new_batch().stage(&key_refs, &db).await {
-                Ok((staged, _values)) => staged,
-                Err(err) => {
-                    self.overlay = overlay;
-                    self.db = Some(db);
-                    return Err(backend_err(err));
-                }
-            };
+            let (staged, _values) = db
+                .new_batch()
+                .stage(&key_refs, db)
+                .await
+                .map_err(backend_err)?;
             let slots = keys
                 .iter()
-                .map(|key| match overlay[key].clone() {
+                .map(|key| match self.overlay[key].clone() {
                     Some(value) => Slot::Put(value),
                     None => Slot::Delete,
                 })
                 .collect();
             // `merkleize` advances the floor with `floor::Proportional`, the policy this
             // commit used before the argument moved out of the call.
-            let merkleized = match staged.merkleize(slots, Vec::new(), &db).await {
-                Ok(merkleized) => merkleized,
-                Err(err) => {
-                    self.overlay = overlay;
-                    self.db = Some(db);
-                    return Err(backend_err(err));
-                }
-            };
-            db = db
-                .apply_batch(merkleized)
-                .await
-                .map_err(backend_err)?;
+            Some(
+                staged
+                    .merkleize(slots, Vec::new(), db)
+                    .await
+                    .map_err(backend_err)?,
+            )
+        } else {
+            None
+        };
+
+        let mut db = self
+            .db
+            .take()
+            .ok_or_else(|| StateError::Backend("state db unavailable after failed commit".into()))?;
+        if let Some(merkleized) = merkleized {
+            db = db.apply_batch(merkleized).await.map_err(backend_err)?;
+            self.overlay.clear();
         }
         db = db.commit().await.map_err(backend_err)?;
         self.root = db.root();
@@ -452,7 +458,11 @@ impl<E: Context + Spawner> QmdbState<E> {
         start: Location<Family>,
         max_ops: NonZeroU64,
     ) -> Result<StateProof, StateError> {
-        let (proof, operations) = self.db().proof(start, max_ops).await.map_err(backend_err)?;
+        let (proof, operations) = self
+            .try_db()?
+            .proof(start, max_ops)
+            .await
+            .map_err(backend_err)?;
         Ok(StateProof {
             proof,
             start,
@@ -475,7 +485,7 @@ impl<E: Context + Spawner> QmdbState<E> {
         max_ops: NonZeroU64,
     ) -> Result<StateProof, StateError> {
         let (proof, operations) = self
-            .db()
+            .try_db()?
             .historical_proof(historical_size, start, max_ops)
             .await
             .map_err(backend_err)?;

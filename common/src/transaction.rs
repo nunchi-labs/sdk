@@ -4,7 +4,6 @@ use commonware_codec::{
 };
 use commonware_cryptography::{sha256::Digest, Hasher, Sha256};
 use nunchi_crypto::{PrivateKey, PublicKey, Signature, SignatureError};
-use std::collections::BTreeSet;
 
 const AUTH_SINGLE: u8 = 0;
 const AUTH_MULTISIG: u8 = 1;
@@ -159,7 +158,10 @@ impl Authorization {
                 if Address::multisig(policy) != *account_id {
                     return Err(SignatureError::IncompatibleKey);
                 }
-                let mut seen = BTreeSet::new();
+                // Check canonical order, membership, and exact threshold count before running
+                // any cryptographic signature verification. Requiring exact threshold count
+                // prevents an unauthenticated observer from stripping excess signatures to
+                // produce a distinct valid `Transaction::digest()`.
                 let mut previous_signer_key: Option<Vec<u8>> = None;
                 for signature in signatures {
                     let signer_key = signature.signer.encode().as_ref().to_vec();
@@ -172,18 +174,15 @@ impl Authorization {
                     if !policy.contains(&signature.signer) {
                         return Err(SignatureError::IncompatibleKey);
                     }
-                    if !seen.insert(signature.signer.clone()) {
-                        return Err(SignatureError::IncompatibleKey);
-                    }
-                    signature.verify(account_id, payload)?;
                     previous_signer_key = Some(signer_key);
                 }
-
-                if seen.len() >= policy.threshold() as usize {
-                    Ok(())
-                } else {
-                    Err(SignatureError::InvalidSignature)
+                if signatures.len() != policy.threshold() as usize {
+                    return Err(SignatureError::InvalidSignature);
                 }
+                for signature in signatures {
+                    signature.verify(account_id, payload)?;
+                }
+                Ok(())
             }
         }
     }
