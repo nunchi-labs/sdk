@@ -35,6 +35,7 @@ fn locked() -> TransferLocked {
 fn anchored() -> ForeignRootAnchored {
     ForeignRootAnchored {
         source_chain_id: chain(b"src"),
+        epoch: 2,
         view: 11,
         state_root: Sha256::hash(&[b"root"]),
     }
@@ -45,6 +46,7 @@ fn claimed() -> TransferClaimed {
     TransferClaimed {
         record_id: TransferRecordId(Sha256::hash(&[b"record"])),
         source_chain_id: source,
+        source_epoch: 2,
         source_view: 7,
         source_asset: AssetId::derive(&source, &Sha256::hash(&[b"coin"])),
         recipient: addr(2),

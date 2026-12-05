@@ -52,9 +52,9 @@ impl Read for BridgeOperationId {
 /// A `BridgeOperation` must decode with `Cfg = ()` (the [`Operation`] contract), but a `StateProof`
 /// needs explicit allocation bounds. These bridge-internal bounds are applied when reading a claim's
 /// proof, so the operation stays self-contained while still capping attacker-controlled allocation.
-const CLAIM_MAX_PROOF_DIGESTS: usize = 4096;
-const CLAIM_MAX_OPERATIONS: usize = 4096;
-const CLAIM_MAX_VALUE_LEN: usize = 65_536;
+const CLAIM_MAX_PROOF_DIGESTS: usize = 128;
+const CLAIM_MAX_OPERATIONS: usize = 64;
+const CLAIM_MAX_VALUE_LEN: usize = 4_096;
 
 fn claim_proof_cfg() -> StateProofCfg {
     StateProofCfg {
@@ -85,6 +85,8 @@ pub enum BridgeOperation {
     Claim {
         /// The source chain the transfer originated on.
         source_chain_id: ChainId,
+        /// The anchored epoch whose root `proof` verifies against.
+        source_epoch: u64,
         /// The anchored view whose root `proof` verifies against.
         source_view: u64,
         /// The transfer record being claimed. It is content-addressed, so `proof` authenticates
@@ -112,12 +114,14 @@ impl Write for BridgeOperation {
             }
             Self::Claim {
                 source_chain_id,
+                source_epoch,
                 source_view,
                 record,
                 proof,
             } => {
                 BridgeOperationId::Claim.write(buf);
                 source_chain_id.write(buf);
+                source_epoch.write(buf);
                 source_view.write(buf);
                 record.write(buf);
                 proof.write(buf);
@@ -139,6 +143,7 @@ impl Read for BridgeOperation {
             }),
             BridgeOperationId::Claim => Ok(Self::Claim {
                 source_chain_id: ChainId::read(buf)?,
+                source_epoch: u64::read(buf)?,
                 source_view: u64::read(buf)?,
                 record: BridgeTransferRecord::read(buf)?,
                 // Decode the embedded proof with fixed bridge-internal bounds so the operation's
@@ -165,11 +170,13 @@ impl EncodeSize for BridgeOperation {
             }
             Self::Claim {
                 source_chain_id,
+                source_epoch,
                 source_view,
                 record,
                 proof,
             } => {
                 source_chain_id.encode_size()
+                    + source_epoch.encode_size()
                     + source_view.encode_size()
                     + record.encode_size()
                     + proof.encode_size()
@@ -187,6 +194,7 @@ impl MaxEncodeSize for BridgeOperation {
         let lock = 1 + ChainId::SIZE + Digest::SIZE + u128::SIZE + Address::SIZE;
         let claim = 1
             + ChainId::SIZE
+            + u64::SIZE
             + u64::SIZE
             + BridgeTransferRecord::SIZE
             + nunchi_common::max_state_proof_encode_size(

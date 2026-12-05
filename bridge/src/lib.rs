@@ -12,9 +12,10 @@ pub mod rpc;
 
 pub mod record;
 pub use record::{
-    escrow_address, foreign_chain_id, foreign_root, is_consumed, mark_consumed, put_foreign_root,
-    store_certified_root, transfer_record, transfer_record_key, AssetId, BridgeTransferRecord,
-    CertifiedRootStatus, ChainId, ForeignRoot, TransferRecordId, BRIDGE_NAMESPACE,
+    escrow_address, foreign_chain_id, foreign_root, is_consumed, latest_foreign_round,
+    mark_consumed, put_foreign_root, store_certified_root, transfer_record, transfer_record_key,
+    AssetId, BridgeTransferRecord, CertifiedRootStatus, ChainId, ForeignRoot, ForeignRound,
+    TransferRecordId, BRIDGE_NAMESPACE,
 };
 
 pub mod events;
@@ -36,12 +37,12 @@ pub use transaction::{
     TransactionPayload as BridgeTransactionPayload,
 };
 
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 use commonware_codec::FixedSize;
-use commonware_consensus::Viewable;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner};
+use commonware_utils::sys_rng;
 use futures::{
     channel::{mpsc, oneshot},
     SinkExt, StreamExt,
@@ -85,12 +86,8 @@ enum Message {
         responder: oneshot::Sender<BridgePayload>,
     },
     Clear,
-    VerifyPayload {
-        payload: BridgePayload,
-        responder: oneshot::Sender<bool>,
-    },
     Submit {
-        finalization: Finalization,
+        finalization: Box<Finalization>,
         responder: oneshot::Sender<SubmitResult>,
     },
 }
@@ -99,6 +96,7 @@ enum Message {
 #[derive(Clone, Debug)]
 pub struct BridgeMailbox {
     sender: mpsc::Sender<Message>,
+    foreign_network: Arc<Scheme>,
 }
 
 impl BridgeMailbox {
@@ -120,18 +118,13 @@ impl BridgeMailbox {
         }
     }
 
-    /// Verify a bridge payload against the configured foreign network.
+    /// Verify a bridge payload directly against the configured foreign network
+    /// without queuing behind untrusted RPC submissions on the actor mailbox.
     pub async fn verify_payload(&self, payload: BridgePayload) -> bool {
-        let (responder, receiver) = oneshot::channel();
-        let mut sender = self.sender.clone();
-        if sender
-            .send(Message::VerifyPayload { payload, responder })
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        receiver.await.unwrap_or_default()
+        let Some(finalization) = payload else {
+            return true;
+        };
+        finalization.verify(&mut sys_rng(), self.foreign_network.as_ref(), &Sequential)
     }
 
     /// Submit a foreign finalization certificate.
@@ -143,7 +136,7 @@ impl BridgeMailbox {
         let mut sender = self.sender.clone();
         if sender
             .send(Message::Submit {
-                finalization,
+                finalization: Box::new(finalization),
                 responder,
             })
             .await
@@ -157,7 +150,7 @@ impl BridgeMailbox {
 
 /// Actor that owns accepted foreign finalization state for a bridge.
 pub struct BridgeActor {
-    foreign_network: Scheme,
+    foreign_network: Arc<Scheme>,
     receiver: mpsc::Receiver<Message>,
     state: State,
 }
@@ -165,14 +158,18 @@ pub struct BridgeActor {
 impl BridgeActor {
     /// Create a bridge actor and its mailbox.
     pub fn new(foreign_network: Scheme, mailbox_size: usize) -> (Self, BridgeMailbox) {
+        let foreign_network = Arc::new(foreign_network);
         let (sender, receiver) = mpsc::channel(mailbox_size);
         (
             Self {
-                foreign_network,
+                foreign_network: foreign_network.clone(),
                 receiver,
                 state: State { latest: None },
             },
-            BridgeMailbox { sender },
+            BridgeMailbox {
+                sender,
+                foreign_network,
+            },
         )
     }
 
@@ -196,14 +193,11 @@ impl BridgeActor {
                 Message::Clear => {
                     self.state.latest = None;
                 }
-                Message::VerifyPayload { payload, responder } => {
-                    let _ = responder.send(self.verify_payload(&mut context, &payload));
-                }
                 Message::Submit {
                     finalization,
                     responder,
                 } => {
-                    let _ = responder.send(self.submit(&mut context, finalization));
+                    let _ = responder.send(self.submit(&mut context, *finalization));
                 }
             }
         }
@@ -216,7 +210,7 @@ impl BridgeActor {
         let Some(finalization) = payload else {
             return true;
         };
-        finalization.verify(rng, &self.foreign_network, &Sequential)
+        finalization.verify(rng, self.foreign_network.as_ref(), &Sequential)
     }
 
     fn submit<R>(&mut self, rng: &mut R, finalization: Finalization) -> SubmitResult
@@ -227,8 +221,9 @@ impl BridgeActor {
             return SubmitResult::Rejected;
         }
 
+        let incoming = ForeignRound::from(finalization.proposal.round);
         let replace = match &self.state.latest {
-            Some(current) => finalization.view() > current.view(),
+            Some(current) => incoming > ForeignRound::from(current.proposal.round),
             None => true,
         };
         if replace {
@@ -244,11 +239,11 @@ impl BridgeActor {
 #[derive(Clone, Debug)]
 pub struct BridgeExtension {
     mailbox: BridgeMailbox,
-    /// Newest certified view loaded by [`ConsensusExtension::preview`].
+    /// Newest certified `(epoch, view)` round loaded by [`ConsensusExtension::preview`].
     ///
     /// `None` means preview has not seen a stored root. Propose then includes the cached
-    /// certificate. A certificate at or behind this view is left out of the next block.
-    committed_view: Option<u64>,
+    /// certificate. A certificate at or behind this round is left out of the next block.
+    committed_round: Option<ForeignRound>,
 }
 
 impl BridgeExtension {
@@ -256,7 +251,7 @@ impl BridgeExtension {
     pub const fn new(mailbox: BridgeMailbox) -> Self {
         Self {
             mailbox,
-            committed_view: None,
+            committed_round: None,
         }
     }
 
@@ -287,18 +282,25 @@ impl ConsensusExtension for BridgeExtension {
     where
         S: StateStore + Send + Sync,
     {
-        self.committed_view = match foreign_chain_id(state).await {
-            Ok(Some(chain)) => record::latest_foreign_view(state, &chain).await.ok().flatten(),
+        self.committed_round = match foreign_chain_id(state).await {
+            Ok(Some(chain)) => record::latest_foreign_round(state, &chain)
+                .await
+                .ok()
+                .flatten(),
             _ => None,
         };
     }
 
     async fn propose(&mut self, _context: RuntimeContext) -> Self::Payload {
         let latest = self.mailbox.latest().await;
-        match (&latest, self.committed_view) {
-            // A certificate that is not newer than the committed root must not be required
+        match (&latest, self.committed_round) {
+            // A certificate that is not newer than the committed round must not be required
             // for the next block. An empty payload is a valid extension.
-            (Some(certificate), Some(committed)) if certificate.view().get() <= committed => None,
+            (Some(certificate), Some(committed))
+                if ForeignRound::from(certificate.proposal.round) <= committed =>
+            {
+                None
+            }
             _ => latest,
         }
     }
@@ -311,9 +313,9 @@ impl ConsensusExtension for BridgeExtension {
     ///
     /// Verification stays in [`ConsensusExtension::verify_payload`]. Applying a certified block
     /// must not wait on the bridge actor: a stopped mailbox cannot reject history that already
-    /// passed validation. An empty payload, a repeat of the stored root, and an older view leave
-    /// the stored root unchanged and still succeed. The same view with a different payload conflicts
-    /// and is rejected.
+    /// passed validation. An empty payload, a repeat of the stored root, and an older round leave
+    /// the stored root unchanged and still succeed. The same round with a different payload
+    /// conflicts and is rejected.
     async fn apply_payload<S>(
         &mut self,
         state: &mut S,
@@ -326,8 +328,12 @@ impl ConsensusExtension for BridgeExtension {
         let Some(finalization) = payload else {
             return true;
         };
-        match store_certified_root(state, finalization.view().get(), finalization.proposal.payload)
-            .await
+        match store_certified_root(
+            state,
+            ForeignRound::from(finalization.proposal.round),
+            finalization.proposal.payload,
+        )
+        .await
         {
             Ok(
                 CertifiedRootStatus::Stored

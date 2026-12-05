@@ -111,7 +111,7 @@ fn read_bounded_orders(buf: &mut impl commonware_codec::Buf) -> Result<Vec<Trans
     Ok(orders)
 }
 
-fn read_bounded_order(buf: &mut impl commonware_codec::Buf) -> Result<Transaction, Error> {
+pub(crate) fn read_bounded_order(buf: &mut impl commonware_codec::Buf) -> Result<Transaction, Error> {
     let account_id = Address::read(buf)?;
     let nonce = u64::read(buf)?;
     let operation = match OperationTag::try_from(u8::read(buf)?)? {

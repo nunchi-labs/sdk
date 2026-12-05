@@ -15,7 +15,7 @@ use crate::ledger::{BridgeError, BridgeLedger, BridgeReceipt};
 use crate::record::{
     consumed_record_key, foreign_chain_id, foreign_root, foreign_root_key, is_consumed,
     put_transfer_record, set_bridge_nonce, store_certified_root, transfer_record_key, AssetId,
-    BridgeTransferRecord, CertifiedRootStatus, ChainId, BRIDGE_NAMESPACE,
+    BridgeTransferRecord, CertifiedRootStatus, ChainId, ForeignRound, BRIDGE_NAMESPACE,
 };
 use crate::transaction::{BridgeOperation, BridgeOperationId, Transaction};
 
@@ -88,7 +88,9 @@ async fn dest_ledger(
 
 async fn certify(state: &mut QmdbState<deterministic::Context>, view: u64, root: sha256::Digest) {
     assert_eq!(
-        store_certified_root(state, view, root).await.expect("store root"),
+        store_certified_root(state, ForeignRound::new(0, view), root)
+            .await
+            .expect("store root"),
         CertifiedRootStatus::Stored
     );
 }
@@ -106,6 +108,7 @@ fn claim_tx(
         nonce,
         BridgeOperation::Claim {
             source_chain_id: source,
+            source_epoch: 0,
             source_view,
             record,
             proof,
@@ -340,24 +343,30 @@ fn certified_root_advances_by_view_and_rejects_conflicts() {
         let second = Sha256::hash(&[b"root-8"]);
         certify(&mut state, 5, first).await;
         assert_eq!(
-            store_certified_root(&mut state, 5, first).await.expect("replay"),
+            store_certified_root(&mut state, ForeignRound::new(0, 5), first)
+                .await
+                .expect("replay"),
             CertifiedRootStatus::Unchanged
         );
         assert_eq!(
-            store_certified_root(&mut state, 5, second)
+            store_certified_root(&mut state, ForeignRound::new(0, 5), second)
                 .await
                 .expect("conflict"),
             CertifiedRootStatus::Conflict
         );
         assert_eq!(
-            store_certified_root(&mut state, 4, Sha256::hash(&[b"root-4"]))
-                .await
-                .expect("stale"),
+            store_certified_root(
+                &mut state,
+                ForeignRound::new(0, 4),
+                Sha256::hash(&[b"root-4"]),
+            )
+            .await
+            .expect("stale"),
             CertifiedRootStatus::Stale
         );
         certify(&mut state, 8, second).await;
         assert_eq!(
-            foreign_root(&state, &source_chain(), 8)
+            foreign_root(&state, &source_chain(), ForeignRound::new(0, 8))
                 .await
                 .expect("read")
                 .expect("stored")
@@ -366,7 +375,7 @@ fn certified_root_advances_by_view_and_rejects_conflicts() {
         );
         // The earlier view remains available to in-flight claims.
         assert_eq!(
-            foreign_root(&state, &source_chain(), 5)
+            foreign_root(&state, &source_chain(), ForeignRound::new(0, 5))
                 .await
                 .expect("read")
                 .expect("kept")
@@ -384,9 +393,13 @@ fn certified_root_requires_one_configured_foreign_chain() {
             .expect("init dest");
         BridgeGenesis::new(dest_chain()).apply(&mut dest);
         assert_eq!(
-            store_certified_root(&mut dest, 7, Sha256::hash(&[b"root"]))
-                .await
-                .expect("unconfigured"),
+            store_certified_root(
+                &mut dest,
+                ForeignRound::new(0, 7),
+                Sha256::hash(&[b"root"]),
+            )
+            .await
+            .expect("unconfigured"),
             CertifiedRootStatus::Unconfigured
         );
         assert_eq!(foreign_chain_id(&dest).await.expect("read"), None);
@@ -535,6 +548,7 @@ fn claim_operation_rejects_every_truncated_prefix() {
         let (_root, proof) = source_root_and_proof(&context, &record).await;
         let op = BridgeOperation::Claim {
             source_chain_id: source_chain(),
+            source_epoch: 0,
             source_view: 7,
             record,
             proof,
@@ -669,7 +683,7 @@ fn apply_surfaces_injected_storage_errors() {
                 inner: dest_state(&context, "fail-latest").await,
                 fail: latest_view_key(&source_chain()),
             },
-            7,
+            ForeignRound::new(0, 7),
             root,
         )
         .await
@@ -680,7 +694,7 @@ fn apply_surfaces_injected_storage_errors() {
         certify(&mut inner, 7, root).await;
         let mut ledger = BridgeLedger::new(FailGet {
             inner,
-            fail: foreign_root_key(&source_chain(), 7),
+            fail: foreign_root_key(&source_chain(), ForeignRound::new(0, 7)),
         });
         let err = ledger
             .apply_transaction(
@@ -713,4 +727,54 @@ fn apply_surfaces_injected_storage_errors() {
             .expect_err("consumed get");
         assert!(matches!(err, BridgeError::Storage(_)));
     });
+}
+
+#[test]
+fn already_claimed_short_circuits_before_proof_verification() {
+    deterministic::Runner::default().start(|context| async move {
+        let recipient = addr(&signer(2));
+        let record = sample_record(recipient);
+        let (root, proof) = source_root_and_proof(&context, &record).await;
+
+        let mut state = dest_state(&context, "replay-before-proof").await;
+        certify(&mut state, 7, root).await;
+        let mut ledger = BridgeLedger::new(state);
+
+        let claimer = signer(3);
+        ledger
+            .apply_transaction(
+                &claim_tx(&claimer, 0, source_chain(), 7, record.clone(), proof),
+                NoopEventSink,
+            )
+            .await
+            .expect("initial claim");
+
+        // Replaying with an invalid/empty proof must still fail with AlreadyClaimed
+        // before running state-proof verification.
+        let mut bad_source = QmdbState::init(context.child("bad"), "bad-proof")
+            .await
+            .expect("init bad");
+        let _ = bad_source.commit().await.expect("commit bad");
+        let bad_bounds = bad_source.operation_bounds();
+        let bad_proof = bad_source
+            .proof(bad_bounds.start, NonZeroU64::new(1).unwrap())
+            .await
+            .expect("bad proof");
+
+        let err = ledger
+            .apply_transaction(
+                &claim_tx(&claimer, 1, source_chain(), 7, record, bad_proof),
+                NoopEventSink,
+            )
+            .await
+            .expect_err("replayed claim");
+        assert_eq!(err, BridgeError::AlreadyClaimed);
+    });
+}
+
+#[test]
+fn bridge_operation_max_encode_size_is_bounded() {
+    const {
+        assert!(<BridgeOperation as commonware_codec::MaxEncodeSize>::MAX_ENCODE_SIZE < 512 * 1024);
+    }
 }

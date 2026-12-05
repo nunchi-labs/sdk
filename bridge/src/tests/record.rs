@@ -6,11 +6,10 @@ use nunchi_crypto::PrivateKey;
 
 use crate::record::{
     bridge_nonce, consumed_record_key, foreign_chain_id, foreign_root, foreign_root_key,
-    is_consumed, latest_foreign_view, local_chain_id, mark_consumed, nonce_key, put_foreign_root,
-    put_transfer_record, set_bridge_nonce, set_foreign_chain_id, set_latest_foreign_view,
-    set_local_chain_id,
-    transfer_record, transfer_record_key, AssetId, BridgeTransferRecord, ChainId, ForeignRoot,
-    TransferRecordId, BRIDGE_NAMESPACE,
+    is_consumed, latest_foreign_round, local_chain_id, mark_consumed, nonce_key, put_foreign_root,
+    put_transfer_record, set_bridge_nonce, set_foreign_chain_id, set_latest_foreign_round,
+    set_local_chain_id, transfer_record, transfer_record_key, AssetId, BridgeTransferRecord,
+    ChainId, ForeignRoot, ForeignRound, TransferRecordId, BRIDGE_NAMESPACE,
 };
 
 fn addr(seed: u64) -> Address {
@@ -203,30 +202,38 @@ fn foreign_root_and_config_accessors_roundtrip() {
         let other = ChainId(Sha256::hash(&[b"other-chain"]));
 
         // Absent until anchored/configured.
-        assert_eq!(foreign_root(&state, &source, 5).await.expect("read"), None);
-        assert_eq!(latest_foreign_view(&state, &source).await.expect("read"), None);
+        let r5 = ForeignRound::new(0, 5);
+        let r6 = ForeignRound::new(0, 6);
+        assert_eq!(foreign_root(&state, &source, r5).await.expect("read"), None);
+        assert_eq!(
+            latest_foreign_round(&state, &source).await.expect("read"),
+            None
+        );
         assert_eq!(foreign_chain_id(&state).await.expect("read"), None);
 
         let root = ForeignRoot {
             state_root: Sha256::hash(&[b"root-5"]),
         };
-        put_foreign_root(&mut state, &source, 5, &root);
-        set_latest_foreign_view(&mut state, &source, 5);
+        put_foreign_root(&mut state, &source, r5, &root);
+        set_latest_foreign_round(&mut state, &source, r5);
         set_foreign_chain_id(&mut state, &source);
         state.commit().await.expect("commit");
 
-        // Everything reads back, scoped by (source chain, view).
+        // Everything reads back, scoped by (source chain, round).
         assert_eq!(
-            foreign_root(&state, &source, 5).await.expect("read"),
+            foreign_root(&state, &source, r5).await.expect("read"),
             Some(root)
         );
-        assert_eq!(foreign_root(&state, &source, 6).await.expect("read"), None);
-        assert_eq!(foreign_root(&state, &other, 5).await.expect("read"), None);
+        assert_eq!(foreign_root(&state, &source, r6).await.expect("read"), None);
+        assert_eq!(foreign_root(&state, &other, r5).await.expect("read"), None);
         assert_eq!(
-            latest_foreign_view(&state, &source).await.expect("read"),
-            Some(5)
+            latest_foreign_round(&state, &source).await.expect("read"),
+            Some(r5)
         );
-        assert_eq!(latest_foreign_view(&state, &other).await.expect("read"), None);
+        assert_eq!(
+            latest_foreign_round(&state, &other).await.expect("read"),
+            None
+        );
         assert_eq!(
             foreign_chain_id(&state).await.expect("read"),
             Some(source)
@@ -253,8 +260,9 @@ fn corrupt_state_values_surface_as_backend_errors() {
         let source = ChainId(Sha256::hash(&[b"foreign-chain"]));
         let garbage = vec![0xff];
 
-        state.set(foreign_root_key(&source, 5), garbage.clone());
-        assert!(foreign_root(&state, &source, 5).await.is_err());
+        let r5 = ForeignRound::new(0, 5);
+        state.set(foreign_root_key(&source, r5), garbage.clone());
+        assert!(foreign_root(&state, &source, r5).await.is_err());
 
         let record = record();
         state.set(transfer_record_key(&record.record_id()), garbage.clone());
@@ -276,9 +284,9 @@ fn corrupt_state_values_surface_as_backend_errors() {
         state.set(ns.key(3u8, b"foreign_chain_id"), garbage.clone());
         assert!(foreign_chain_id(&state).await.is_err());
 
-        // Latest-view table discriminant 5 matches `Table::ForeignLatestView`.
+        // Latest-round table discriminant 5 matches `Table::ForeignLatestRound`.
         state.set(ns.key(5u8, source.encode().as_ref()), garbage);
-        assert!(latest_foreign_view(&state, &source).await.is_err());
+        assert!(latest_foreign_round(&state, &source).await.is_err());
     });
 }
 
@@ -310,8 +318,10 @@ fn destination_accessors_propagate_storage_errors() {
     deterministic::Runner::default().start(|_context| async move {
         let source = ChainId(Sha256::hash(&[b"foreign-chain"]));
         let store = FailStore;
-        assert!(foreign_root(&store, &source, 1).await.is_err());
-        assert!(latest_foreign_view(&store, &source).await.is_err());
+        assert!(foreign_root(&store, &source, ForeignRound::new(0, 1))
+            .await
+            .is_err());
+        assert!(latest_foreign_round(&store, &source).await.is_err());
         assert!(foreign_chain_id(&store).await.is_err());
     });
 }

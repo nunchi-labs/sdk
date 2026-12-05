@@ -173,9 +173,9 @@ impl<D: ClobDB> ClobLedger<D> {
             });
         }
         self.ensure_nonce_index_fits([&tx.account_id]).await?;
+        let next_nonce = expected.checked_add(1).ok_or(ClobError::NonceOverflow)?;
 
         self.apply_operation(tx, context).await?;
-        let next_nonce = expected.checked_add(1).ok_or(ClobError::NonceOverflow)?;
         self.record_nonce(&tx.account_id, next_nonce).await?;
         Ok(())
     }
@@ -320,30 +320,118 @@ impl<D: ClobDB> ClobLedger<D> {
             }
         }
 
+        let resting_by_id: BTreeMap<OrderId, Order> = resting_orders
+            .iter()
+            .map(|order| (order.id, order.clone()))
+            .collect();
+
+        // Precompute and validate side-book, account-order, and nonce-index
+        // updates once per affected key before staging any database writes.
+        let mut updates_by_book: BTreeMap<(MarketId, Side), Vec<Order>> = BTreeMap::new();
+        let mut updates_by_account: BTreeMap<Address, Vec<Order>> = BTreeMap::new();
+        for order in replay.orders.values() {
+            updates_by_book
+                .entry((order.market, order.side))
+                .or_default()
+                .push(order.clone());
+            updates_by_account
+                .entry(order.owner.clone())
+                .or_default()
+                .push(order.clone());
+        }
+
+        let mut planned_side_books = Vec::with_capacity(updates_by_book.len());
+        for ((market, side), updated_orders) in updates_by_book {
+            let existing_ids = self.db.side_book(&market, side).await?;
+            let mut orders = Vec::new();
+            for id in existing_ids {
+                if replay.orders.contains_key(&id) {
+                    continue;
+                }
+                if let Some(resting) = resting_by_id.get(&id) {
+                    orders.push(resting.clone());
+                }
+            }
+            for order in updated_orders {
+                if order.status.is_open() && order.remaining_base > 0 {
+                    orders.push(order);
+                }
+            }
+            if orders.len() > MAX_BOOK_ORDERS {
+                return Err(ClobError::BookFull);
+            }
+            orders.sort_by(order_priority_cmp);
+            let ids = orders.into_iter().map(|order| order.id).collect::<Vec<_>>();
+            planned_side_books.push((market, side, ids));
+        }
+
+        let mut planned_account_orders = Vec::with_capacity(updates_by_account.len());
+        for (owner, updated_orders) in updates_by_account {
+            let mut ids = self.db.account_orders(&owner).await?;
+            let touched: BTreeSet<OrderId> = updated_orders.iter().map(|order| order.id).collect();
+            ids.retain(|id| !touched.contains(id));
+            for order in updated_orders {
+                if order.status.is_open() && order.remaining_base > 0 {
+                    ids.push(order.id);
+                }
+            }
+            if ids.len() > MAX_ACCOUNT_ORDERS {
+                return Err(ClobError::AccountIndexFull);
+            }
+            planned_account_orders.push((owner, ids));
+        }
+
+        let mut nonce_accounts = self.db.nonce_accounts().await?;
+        let mut nonce_account_set: BTreeSet<Address> = nonce_accounts.iter().cloned().collect();
+        let mut nonce_accounts_changed = false;
+        for account in expected_nonces.keys() {
+            if nonce_account_set.insert(account.clone()) {
+                if nonce_accounts.len() >= MAX_NONCE_ACCOUNTS {
+                    return Err(ClobError::NonceIndexFull);
+                }
+                nonce_accounts.push(account.clone());
+                nonce_accounts_changed = true;
+            }
+        }
+
+        let mut fills_by_market: BTreeMap<MarketId, Vec<&Fill>> = BTreeMap::new();
         for fill in &replay.fills {
-            let mut market_fills = self.db.market_fills(&fill.market).await?;
-            self.db.set_fill(fill);
-            market_fills.push(fill.id);
+            fills_by_market.entry(fill.market).or_default().push(fill);
+        }
+        for (market, fills) in fills_by_market {
+            let mut market_fills = self.db.market_fills(&market).await?;
+            for fill in fills {
+                self.db.set_fill(fill);
+                market_fills.push(fill.id);
+            }
             let pruned_fill_ids = prune_oldest_fill_ids(&mut market_fills);
             for fill_id in pruned_fill_ids {
                 self.db.remove_fill(&fill_id);
             }
-            self.db.set_market_fills(&fill.market, &market_fills);
+            self.db.set_market_fills(&market, &market_fills);
         }
-        // Removals first. `replay.orders` is ordered by id, so a new resting order can sort
-        // before the fill that frees its slot and trip the book cap on a batch that still fits.
-        let updates = split_order_updates(replay.orders);
-        for (order_id, order) in updates.removals {
-            self.persist_order_update(order_id, &order).await?;
+
+        for (order_id, order) in replay.orders {
+            if order.status.is_open() && order.remaining_base > 0 {
+                self.db.set_order(&order);
+            } else {
+                self.db.remove_order(&order_id);
+            }
         }
-        for (order_id, order) in updates.upserts {
-            self.persist_order_update(order_id, &order).await?;
+        for (market, side, ids) in planned_side_books {
+            self.db.set_side_book(&market, side, &ids);
+        }
+        for (owner, ids) in planned_account_orders {
+            self.db.set_account_orders(&owner, &ids);
         }
         for (market, sequence) in replay.sequences {
             self.db.set_market_sequence(&market, sequence);
         }
+        if nonce_accounts_changed {
+            self.db.set_nonce_accounts(&nonce_accounts);
+        }
         for (account, nonce) in expected_nonces {
-            self.record_nonce(&account, nonce).await?;
+            self.db.set_nonce(&account, nonce);
         }
         Ok(())
     }
@@ -436,82 +524,6 @@ impl<D: ClobDB> ClobLedger<D> {
         }
         Ok(orders)
     }
-
-    async fn persist_order_update(
-        &mut self,
-        order_id: OrderId,
-        order: &Order,
-    ) -> Result<(), ClobError> {
-        if order.status.is_open() && order.remaining_base > 0 {
-            self.db.set_order(order);
-            self.upsert_side_book_order(order).await?;
-            self.upsert_account_order(order).await?;
-        } else {
-            self.remove_side_book_order(order).await?;
-            self.remove_account_order(order).await?;
-            self.db.remove_order(&order_id);
-        }
-        Ok(())
-    }
-
-    async fn upsert_side_book_order(&mut self, order: &Order) -> Result<(), ClobError> {
-        let mut ids = self.db.side_book(&order.market, order.side).await?;
-        let was_present = ids.iter().any(|id| id == &order.id);
-        ids.retain(|id| id != &order.id);
-        if !was_present && ids.len() == MAX_BOOK_ORDERS {
-            return Err(ClobError::BookFull);
-        }
-        ids.push(order.id);
-        let mut orders = self.load_existing_book_orders(ids, order).await?;
-        orders.sort_by(order_priority_cmp);
-        let ids = orders.into_iter().map(|order| order.id).collect::<Vec<_>>();
-        self.db.set_side_book(&order.market, order.side, &ids);
-        Ok(())
-    }
-
-    async fn remove_side_book_order(&mut self, order: &Order) -> Result<(), ClobError> {
-        let mut ids = self.db.side_book(&order.market, order.side).await?;
-        ids.retain(|id| id != &order.id);
-        self.db.set_side_book(&order.market, order.side, &ids);
-        Ok(())
-    }
-
-    async fn load_existing_book_orders(
-        &self,
-        ids: Vec<OrderId>,
-        updated: &Order,
-    ) -> Result<Vec<Order>, ClobError> {
-        let mut orders = Vec::with_capacity(ids.len());
-        for id in ids {
-            if id == updated.id {
-                orders.push(updated.clone());
-            } else if let Some(order) = self.db.order(&id).await? {
-                if order.status.is_open() && order.remaining_base > 0 {
-                    orders.push(order);
-                }
-            }
-        }
-        Ok(orders)
-    }
-
-    async fn upsert_account_order(&mut self, order: &Order) -> Result<(), ClobError> {
-        let mut ids = self.db.account_orders(&order.owner).await?;
-        let was_present = ids.iter().any(|id| id == &order.id);
-        ids.retain(|id| id != &order.id);
-        if !was_present && ids.len() == MAX_ACCOUNT_ORDERS {
-            return Err(ClobError::AccountIndexFull);
-        }
-        ids.push(order.id);
-        self.db.set_account_orders(&order.owner, &ids);
-        Ok(())
-    }
-
-    async fn remove_account_order(&mut self, order: &Order) -> Result<(), ClobError> {
-        let mut ids = self.db.account_orders(&order.owner).await?;
-        ids.retain(|id| id != &order.id);
-        self.db.set_account_orders(&order.owner, &ids);
-        Ok(())
-    }
 }
 
 fn order_priority_cmp(left: &Order, right: &Order) -> Ordering {
@@ -576,24 +588,6 @@ pub(crate) fn validate_market(
         return Err(ClobError::InvalidMarket("lot size must be non-zero"));
     }
     Ok(())
-}
-
-struct OrderUpdateBatches {
-    removals: Vec<(OrderId, Order)>,
-    upserts: Vec<(OrderId, Order)>,
-}
-
-fn split_order_updates(orders: BTreeMap<OrderId, Order>) -> OrderUpdateBatches {
-    let mut removals = Vec::new();
-    let mut upserts = Vec::new();
-    for (order_id, order) in orders {
-        if order.status.is_open() && order.remaining_base > 0 {
-            upserts.push((order_id, order));
-        } else {
-            removals.push((order_id, order));
-        }
-    }
-    OrderUpdateBatches { removals, upserts }
 }
 
 fn prune_oldest_fill_ids(fill_ids: &mut Vec<FillId>) -> Vec<FillId> {

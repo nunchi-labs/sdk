@@ -28,7 +28,7 @@ use std::num::NonZeroU64;
 
 use crate::genesis::BridgeGenesis;
 use crate::ledger::BridgeLedger;
-use crate::record::{foreign_root, AssetId, BridgeTransferRecord, ChainId};
+use crate::record::{foreign_root, AssetId, BridgeTransferRecord, ChainId, ForeignRound};
 use crate::transaction::{BridgeOperation, Transaction};
 use crate::{BridgeActor, BridgeBlock, BridgeExtension, BridgePayload, SubmitResult};
 use nunchi_crypto::PrivateKey;
@@ -40,9 +40,14 @@ fn schemes(seed: u64) -> Vec<Scheme> {
     vrf::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4).schemes
 }
 
-fn finalization_over(schemes: &[Scheme], view: u64, payload: sha256::Digest) -> Finalization {
+fn finalization_in_epoch(
+    schemes: &[Scheme],
+    epoch: u64,
+    view: u64,
+    payload: sha256::Digest,
+) -> Finalization {
     let proposal = Proposal::new(
-        Round::new(Epoch::zero(), View::new(view)),
+        Round::new(Epoch::new(epoch), View::new(view)),
         View::new(view.saturating_sub(1)),
         payload,
     );
@@ -52,6 +57,10 @@ fn finalization_over(schemes: &[Scheme], view: u64, payload: sha256::Digest) -> 
         .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
         .collect();
     CFinalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential).unwrap()
+}
+
+fn finalization_over(schemes: &[Scheme], view: u64, payload: sha256::Digest) -> Finalization {
+    finalization_in_epoch(schemes, 0, view, payload)
 }
 
 fn finalization(schemes: &[Scheme], view: u64, payload: &[u8]) -> Finalization {
@@ -247,7 +256,7 @@ fn verified_finalization_stores_certified_root_for_claims() {
                 .await
         );
         assert_eq!(
-            foreign_root(&dest_state, &source, 7)
+            foreign_root(&dest_state, &source, ForeignRound::new(0, 7))
                 .await
                 .expect("read")
                 .expect("stored")
@@ -263,7 +272,7 @@ fn verified_finalization_stores_certified_root_for_claims() {
                 .await
         );
         assert_eq!(
-            foreign_root(&dest_state, &source, 7)
+            foreign_root(&dest_state, &source, ForeignRound::new(0, 7))
                 .await
                 .expect("read")
                 .expect("stored")
@@ -281,7 +290,7 @@ fn verified_finalization_stores_certified_root_for_claims() {
         let wrong_schemes = schemes(8);
         let wrong = finalization_over(&wrong_schemes, 9, Sha256::hash(&[b"wrong-root"]));
         assert!(!extension.verify_payload(&Some(wrong)).await);
-        assert!(foreign_root(&dest_state, &source, 9)
+        assert!(foreign_root(&dest_state, &source, ForeignRound::new(0, 9))
             .await
             .expect("read")
             .is_none());
@@ -297,6 +306,7 @@ fn verified_finalization_stores_certified_root_for_claims() {
                     0,
                     BridgeOperation::Claim {
                         source_chain_id: source,
+                        source_epoch: 0,
                         source_view: 7,
                         record,
                         proof,
@@ -348,12 +358,90 @@ fn apply_payload_does_not_require_the_bridge_actor() {
                 .await
         );
         assert_eq!(
-            foreign_root(&state, &source, 4)
+            foreign_root(&state, &source, ForeignRound::new(0, 4))
                 .await
                 .expect("read")
                 .expect("stored")
                 .state_root,
             root
+        );
+    });
+}
+
+#[test]
+fn verify_payload_does_not_depend_on_actor_mailbox() {
+    let runner = deterministic::Runner::default();
+    runner.start(|_context| async move {
+        let foreign = schemes(10);
+        let (_actor, mailbox) = BridgeActor::new(foreign[0].clone(), 1);
+        let mut extension = BridgeExtension::new(mailbox);
+        let certificate = finalization_over(&foreign, 4, Sha256::hash(&[b"direct-verify"]));
+
+        // Actor is never started, yet direct verification still succeeds for None and valid certs.
+        assert!(extension.verify_payload(&None).await);
+        assert!(extension.verify_payload(&Some(certificate)).await);
+        let wrong = finalization_over(&schemes(11), 4, Sha256::hash(&[b"wrong"]));
+        assert!(!extension.verify_payload(&Some(wrong)).await);
+    });
+}
+
+#[test]
+fn epoch_transition_with_reset_view_advances_anchor() {
+    let runner = deterministic::Runner::default();
+    runner.start(|context| async move {
+        let source = ChainId(Sha256::hash(&[b"source-chain"]));
+        let foreign = schemes(12);
+        let (actor, mailbox) = BridgeActor::new(foreign[0].clone(), 16);
+        let _actor = actor.start(context.child("bridge"));
+        let mut extension = BridgeExtension::new(mailbox.clone());
+
+        let mut state = QmdbState::init(context.child("dst"), "epoch-transition")
+            .await
+            .expect("init");
+        BridgeGenesis::new(ChainId(Sha256::hash(&[b"dest-chain"])))
+            .with_foreign_chain(source)
+            .apply(&mut state);
+
+        // Anchor epoch 0 view 10.
+        let root0 = Sha256::hash(&[b"epoch-0-root"]);
+        let cert0 = finalization_in_epoch(&foreign, 0, 10, root0);
+        assert_eq!(mailbox.submit(cert0.clone()).await, SubmitResult::Updated);
+        assert!(
+            extension
+                .apply_payload(&mut state, RuntimeContext::default(), &Some(cert0))
+                .await
+        );
+        extension.preview(&mut state).await;
+        assert_eq!(extension.propose(RuntimeContext::default()).await, None);
+
+        // Next epoch resets view to 1; both actor and extension must treat (1, 1) > (0, 10).
+        let root1 = Sha256::hash(&[b"epoch-1-root"]);
+        let cert1 = finalization_in_epoch(&foreign, 1, 1, root1);
+        assert_eq!(mailbox.submit(cert1.clone()).await, SubmitResult::Updated);
+        assert_eq!(
+            extension.propose(RuntimeContext::default()).await,
+            Some(cert1.clone())
+        );
+        assert!(
+            extension
+                .apply_payload(&mut state, RuntimeContext::default(), &Some(cert1))
+                .await
+        );
+        assert_eq!(
+            foreign_root(&state, &source, ForeignRound::new(1, 1))
+                .await
+                .expect("read")
+                .expect("stored")
+                .state_root,
+            root1
+        );
+        assert_eq!(
+            foreign_root(&state, &source, ForeignRound::new(0, 10))
+                .await
+                .expect("read")
+                .expect("kept")
+                .state_root,
+            root0
         );
     });
 }
