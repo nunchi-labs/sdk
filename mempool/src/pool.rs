@@ -485,14 +485,12 @@ impl<T: PoolTransaction> Pool<T> {
             return Err(AdmissionError::PoolFull);
         }
 
-        // Prevent single-tx gapped lanes from churning out other gapped lanes
-        // of equal or smaller queue depth.
+        // Prevent gapped lanes from churning out other gapped lanes of equal or
+        // smaller queue depth regardless of lane key ordering.
         let incoming_len = self.queues.get(incoming_account).map_or(0, BTreeMap::len);
         if !incoming_is_ready && victim_gapped && victim_account != *incoming_account {
             let projected_len = incoming_len + 1;
-            if victim_len < projected_len
-                || (victim_len == projected_len && *incoming_account <= victim_account)
-            {
+            if victim_len <= projected_len {
                 return Err(AdmissionError::PoolFull);
             }
         }

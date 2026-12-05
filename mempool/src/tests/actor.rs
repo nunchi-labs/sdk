@@ -234,3 +234,21 @@ fn p2p_rejects_oversized_and_trailing_bytes() {
         panic!("valid gossiped transaction did not reach peer");
     });
 }
+
+#[test]
+fn seed_state_through_handle_prunes_stale_nonces() {
+    deterministic::Runner::default().start(|context| async move {
+        let (mempool, handle) = Mempool::new(PoolConfig::default());
+        mempool.start(context);
+
+        handle.submit(tx(1, 0, 10)).await.unwrap();
+        handle.submit(tx(1, 1, 11)).await.unwrap();
+        handle.submit(tx(1, 2, 12)).await.unwrap();
+
+        handle.seed_state(42, vec![(1, 2)]).await;
+
+        let pending = handle.pending(10).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 12);
+    });
+}

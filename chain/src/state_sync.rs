@@ -621,30 +621,55 @@ where
         };
 
         // Hand each ready waiter this candidate without blocking the actor loop.
-        // Keep its channel open so `Feedback::reject` can wait for another peer.
+        // If a subscriber's single-slot channel is full, defer its send onto
+        // `self.work` so no candidate or resolver feedback is dropped.
         let mut verdicts = Vec::new();
-        for subscriber in subscribers.iter_mut() {
+        let mut deferred = Vec::new();
+        for subscriber in subscribers.iter() {
             let (verdict_tx, verdict_rx) = oneshot::channel();
-            if subscriber.try_send((decoded.clone(), verdict_tx)).is_ok() {
-                verdicts.push(verdict_rx);
+            match subscriber.try_send((decoded.clone(), verdict_tx)) {
+                Ok(()) => verdicts.push(verdict_rx),
+                Err(mpsc::error::TrySendError::Full(payload)) => {
+                    deferred.push((subscriber.clone(), payload, verdict_rx));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
         subscribers.retain(|subscriber| !subscriber.is_closed());
         if subscribers.is_empty() {
             self.pending.remove(&key);
         }
-        if verdicts.is_empty() {
+        if verdicts.is_empty() && deferred.is_empty() {
             return;
         }
 
         self.work.push(Box::pin(async move {
+            let immediate = async {
+                let mut results = Vec::with_capacity(verdicts.len());
+                for verdict in verdicts {
+                    if let Ok(approved) = verdict.await {
+                        results.push(approved);
+                    }
+                }
+                results
+            };
+            let delayed = future::join_all(deferred.into_iter().map(
+                |(sender, payload, verdict)| async move {
+                    if sender.send(payload).await.is_err() {
+                        return None;
+                    }
+                    verdict.await.ok()
+                },
+            ));
+            let (immediate_results, delayed_results) = future::join(immediate, delayed).await;
             let mut judged = false;
             let mut peer_valid = true;
-            for verdict in verdicts {
-                if let Ok(approved) = verdict.await {
-                    judged = true;
-                    peer_valid &= approved;
-                }
+            for approved in immediate_results
+                .into_iter()
+                .chain(delayed_results.into_iter().flatten())
+            {
+                judged = true;
+                peer_valid &= approved;
             }
             if judged {
                 feedback_tx.send_lossy(peer_valid);
@@ -1320,6 +1345,40 @@ mod tests {
             SyncFeedback::new(verdict1, sub1_rx).accept();
             let _ = actor.work.next().await;
             assert!(ack1_rx.await.unwrap());
+        });
+    }
+
+    #[test]
+    fn deliver_while_subscriber_channel_full_delivers_next_candidate_after_reject() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let request = test_request_at(Location::new(1));
+
+            let (sub_tx, mut sub_rx) = test_subscriber();
+            actor.pending.insert(request, vec![sub_tx]);
+
+            let (ack1_tx, ack1_rx) = oneshot::channel();
+            let (ack2_tx, ack2_rx) = oneshot::channel();
+            // Deliver a second candidate before the subscriber has read the first,
+            // filling the single-slot subscriber channel.
+            actor.handle_deliver(request, encoded_fetch_payload(), ack1_tx);
+            actor.handle_deliver(request, encoded_fetch_payload(), ack2_tx);
+
+            let (_first_resp, first_verdict) = sub_rx.recv().await.expect("first candidate");
+            let retry = SyncFeedback::new(first_verdict, sub_rx).reject();
+            let work = async { while actor.work.next().await.is_some() {} };
+            let ((), ()) = future::join(
+                async {
+                    let (_second_resp, second_feedback) =
+                        retry.await.expect("second candidate should not be dropped");
+                    second_feedback.accept();
+                },
+                work,
+            )
+            .await;
+
+            assert!(!ack1_rx.await.unwrap());
+            assert!(ack2_rx.await.unwrap());
         });
     }
 

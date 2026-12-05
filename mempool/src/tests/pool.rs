@@ -103,6 +103,38 @@ fn pool_with_gapped_and_ready() -> Pool<TestTx> {
 }
 
 #[test]
+fn gapped_tx_cannot_churn_equal_depth_gapped_lanes_regardless_of_key() {
+    let mut full = pool(small_config());
+    full.admit(tx(1, 5, 15)).unwrap();
+    full.admit(tx(2, 5, 25)).unwrap();
+    full.admit(tx(3, 5, 35)).unwrap();
+    full.admit(tx(4, 5, 45)).unwrap();
+
+    // Neither a smaller nor a larger lane key may evict equal-depth gapped lanes.
+    assert_eq!(full.admit(tx(0, 5, 5)), Err(AdmissionError::PoolFull));
+    assert_eq!(full.admit(tx(99, 5, 99)), Err(AdmissionError::PoolFull));
+    assert_eq!(full.status_of(&digest(15)), Some(TxStatus::Pending));
+    assert_eq!(full.status_of(&digest(25)), Some(TxStatus::Pending));
+    assert_eq!(full.status_of(&digest(35)), Some(TxStatus::Pending));
+    assert_eq!(full.status_of(&digest(45)), Some(TxStatus::Pending));
+
+    // A deeper gapped lane can still be trimmed by a shallower incoming gapped lane.
+    let mut skewed = pool(small_config());
+    skewed.admit(tx(1, 5, 15)).unwrap();
+    skewed.admit(tx(1, 6, 16)).unwrap();
+    skewed.admit(tx(1, 7, 17)).unwrap();
+    skewed.admit(tx(2, 5, 25)).unwrap();
+    skewed.admit(tx(3, 5, 35)).unwrap();
+    assert_eq!(
+        skewed.status_of(&digest(17)),
+        Some(TxStatus::Dropped {
+            reason: DropReason::Evicted
+        })
+    );
+    assert_eq!(skewed.status_of(&digest(35)), Some(TxStatus::Pending));
+}
+
+#[test]
 fn seed_state_advances_height_and_prunes_stale_nonces() {
     let mut pool = pool(small_config());
     pool.admit(tx(1, 0, 10)).unwrap();
