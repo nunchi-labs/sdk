@@ -64,6 +64,7 @@ const CONFLICT_NOTARIZATION: &str = "conflicting notarization";
 const CONFLICT_FINALIZATION: &str = "conflicting finalization";
 const CONSENSUS_BROADCAST_CAPACITY: usize = 256;
 const MAX_WS_CONNECTIONS: usize = 256;
+const MAX_CONCURRENT_VERIFICATIONS: usize = 32;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BlockCfg = (NonZeroU32, ());
@@ -121,6 +122,9 @@ struct VerifierState {
     scheme: Scheme,
     latest_epoch: Epoch,
     output: Option<DkgOutput>,
+    /// True when `latest_epoch` was advanced by replaying the exact same
+    /// output from an earlier epoch rather than a distinct reshared output.
+    replayed_previous_output: bool,
 }
 
 impl VerifierState {
@@ -129,6 +133,7 @@ impl VerifierState {
             scheme: initial_scheme,
             latest_epoch: initial_epoch,
             output,
+            replayed_previous_output: false,
         }
     }
 
@@ -145,10 +150,9 @@ impl VerifierState {
         if output.public().public() != self.scheme.identity() {
             return Err("DKG output changed the threshold identity");
         }
-        // Prevent unauthenticated callers from latching `latest_epoch` to an
-        // arbitrary future value (such as `u64::MAX`) and locking out real epochs.
-        let max_allowed = Epoch::new(max_observed_epoch.get().saturating_add(1));
-        if epoch > max_allowed {
+        // Only accept DKG checkpoints for epochs already authenticated by a
+        // threshold-signed consensus artifact (seed, notarization, or finalization).
+        if epoch > max_observed_epoch {
             return Err("DKG output epoch is ahead of observed chain epochs");
         }
         if epoch < self.latest_epoch {
@@ -157,12 +161,14 @@ impl VerifierState {
         if epoch == self.latest_epoch && self.output.as_ref() == Some(&output) {
             return Ok(false);
         }
-        if epoch == self.latest_epoch && self.output.is_some() {
+        if epoch == self.latest_epoch && self.output.is_some() && !self.replayed_previous_output {
             return Err("conflicting DKG output for current epoch");
         }
 
+        let same_as_previous = epoch > self.latest_epoch && self.output.as_ref() == Some(&output);
         self.output = Some(output);
         self.latest_epoch = epoch;
+        self.replayed_previous_output = same_as_previous;
         Ok(true)
     }
 }
@@ -176,6 +182,7 @@ pub struct Indexer {
     consensus_tx: broadcast::Sender<Bytes>,
     summary_tx: broadcast::Sender<SummaryEvent>,
     ws_slots: Arc<Semaphore>,
+    verify_slots: Arc<Semaphore>,
 }
 
 impl Indexer {
@@ -211,6 +218,7 @@ impl Indexer {
             consensus_tx,
             summary_tx,
             ws_slots: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+            verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
         }
     }
 
@@ -590,11 +598,19 @@ async fn seed_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Ok(seed) = Seed::decode(body) else {
-        return StatusCode::BAD_REQUEST;
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
     };
-    match tokio::task::spawn_blocking(move || indexer.submit_seed(seed)).await {
-        Ok(result) => upload_status(result),
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(seed) = Seed::decode(body) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_seed(seed))
+    })
+    .await
+    {
+        Ok(status) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -613,11 +629,19 @@ async fn notarization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Ok(notarized) = Notarized::decode_cfg(body, &indexer.block_cfg()) else {
-        return StatusCode::BAD_REQUEST;
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
     };
-    match tokio::task::spawn_blocking(move || indexer.submit_notarization(notarized)).await {
-        Ok(result) => upload_status(result),
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(notarized) = Notarized::decode_cfg(body, &indexer.block_cfg()) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_notarization(notarized))
+    })
+    .await
+    {
+        Ok(status) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -636,11 +660,19 @@ async fn finalization_upload(
     AxumState(indexer): AxumState<Arc<Indexer>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Ok(finalized) = Finalized::decode_cfg(body, &indexer.block_cfg()) else {
-        return StatusCode::BAD_REQUEST;
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
     };
-    match tokio::task::spawn_blocking(move || indexer.submit_finalization(finalized)).await {
-        Ok(result) => upload_status(result),
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(finalized) = Finalized::decode_cfg(body, &indexer.block_cfg()) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        upload_status(indexer.submit_finalization(finalized))
+    })
+    .await
+    {
+        Ok(status) => status,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -675,12 +707,23 @@ async fn dkg_output_upload(
     Path(epoch): Path<u64>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match DkgOutput::decode_cfg(body, &indexer.dkg_output_cfg()) {
-        Ok(output) => match indexer.submit_dkg_output(Epoch::new(epoch), output) {
-            Ok(()) => StatusCode::OK,
-            Err(_) => StatusCode::UNAUTHORIZED,
-        },
-        Err(_) => StatusCode::BAD_REQUEST,
+    let Ok(permit) = indexer.verify_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match DkgOutput::decode_cfg(body, &indexer.dkg_output_cfg()) {
+            Ok(output) => match indexer.submit_dkg_output(Epoch::new(epoch), output) {
+                Ok(()) => StatusCode::OK,
+                Err(_) => StatusCode::UNAUTHORIZED,
+            },
+            Err(_) => StatusCode::BAD_REQUEST,
+        }
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -1061,7 +1104,7 @@ mod tests {
         let indexer = Indexer::new_from_output(output.clone(), NZU32!(4))
             .with_dkg_output_state_dir(path.clone());
 
-        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(2);
         indexer
             .submit_dkg_output(Epoch::new(2), output.clone())
             .unwrap();
@@ -1172,24 +1215,112 @@ mod tests {
         assert_eq!(indexer.store.read().unwrap().finalizations.len(), 2);
     }
 
+    fn output_with_players(rng_seed: u64, player_seed: u64) -> DkgOutput {
+        let players = Set::from_iter_dedup(
+            (0..4).map(|offset| ed25519::PrivateKey::from_seed(player_seed + offset).public_key()),
+        );
+        let mut rng = TestRng::new(rng_seed);
+        deal::<MinSig, _, N3f1>(&mut rng, Mode::NonZeroCounter, players)
+            .expect("deal")
+            .0
+    }
+
     #[test]
-    fn far_future_dkg_output_epoch_cannot_lock_out_indexer() {
+    fn unobserved_future_dkg_output_epoch_cannot_lock_out_indexer() {
         let output = output(31);
         let indexer = Indexer::new_from_output(output.clone(), NZU32!(4));
 
-        let err = indexer
-            .submit_dkg_output(Epoch::new(u64::MAX), output.clone())
-            .unwrap_err();
-        assert_eq!(err, "DKG output epoch is ahead of observed chain epochs");
+        for future_epoch in [Epoch::new(1), Epoch::new(u64::MAX)] {
+            let err = indexer
+                .submit_dkg_output(future_epoch, output.clone())
+                .unwrap_err();
+            assert_eq!(err, "DKG output epoch is ahead of observed chain epochs");
+        }
         assert_eq!(
             indexer.store.read().unwrap().verifier.latest_epoch,
             Epoch::zero()
         );
-        // Immediate next epoch (observed + 1) is still accepted.
+
+        // Once epoch 1 is observed via a verified consensus artifact, epoch 1 is accepted.
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
         indexer.submit_dkg_output(Epoch::new(1), output).unwrap();
         assert_eq!(
             indexer.store.read().unwrap().verifier.latest_epoch,
             Epoch::new(1)
         );
+    }
+
+    #[test]
+    fn replaying_previous_dkg_output_cannot_lock_out_honest_next_epoch_output() {
+        let output0 = output_with_players(40, 100);
+        let output1 = output_with_players(40, 200);
+        let output_conflict = output_with_players(40, 300);
+        assert_eq!(output0.public().public(), output1.public().public());
+        assert_ne!(output0, output1);
+        assert_ne!(output1, output_conflict);
+
+        let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4));
+        indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
+
+        // Attacker replays the epoch-0 output at observed epoch 1.
+        indexer.submit_dkg_output(Epoch::new(1), output0).unwrap();
+
+        // The honest distinct epoch-1 output must still replace the replay.
+        indexer
+            .submit_dkg_output(Epoch::new(1), output1.clone())
+            .unwrap();
+        assert_eq!(
+            indexer.store.read().unwrap().verifier.output.as_ref(),
+            Some(&output1)
+        );
+
+        // Once a distinct output is installed for epoch 1, conflicting outputs fail.
+        assert_eq!(
+            indexer.submit_dkg_output(Epoch::new(1), output_conflict),
+            Err("conflicting DKG output for current epoch")
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_verification_concurrency_is_bounded() {
+        let schemes = schemes();
+        let indexer = Arc::new(Indexer::new(*schemes[0].identity(), NZU32!(4)));
+        let held = indexer
+            .verify_slots
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_VERIFICATIONS as u32)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seed_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            notarization_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            finalization_upload(AxumState(Arc::clone(&indexer)), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            dkg_output_upload(AxumState(Arc::clone(&indexer)), Path(0), Bytes::new())
+                .await
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        drop(held);
     }
 }
