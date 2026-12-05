@@ -190,10 +190,9 @@ impl<D: OracleDB> OracleLedger<D> {
 
         let mut namespace_records = self.db.namespace_index(namespace, interval).await?;
         let mut writer_records = self.db.writer_index(signer, interval).await?;
-        // Only the writer's own bucket gates admission so permissionless spam
-        // in a shared namespace cannot prevent honest writers from persisting
-        // records and updating their writer index.
-        if writer_records.len() == MAX_RECORDS_PER_BUCKET {
+        if namespace_records.len() >= MAX_RECORDS_PER_BUCKET
+            || writer_records.len() >= MAX_RECORDS_PER_BUCKET
+        {
             return Err(OracleError::IndexFull);
         }
 
@@ -210,11 +209,9 @@ impl<D: OracleDB> OracleLedger<D> {
         };
         self.db.set_record(&record);
 
-        if namespace_records.len() < MAX_RECORDS_PER_BUCKET {
-            namespace_records.push(id);
-            self.db
-                .set_namespace_index(namespace, interval, &namespace_records);
-        }
+        namespace_records.push(id);
+        self.db
+            .set_namespace_index(namespace, interval, &namespace_records);
 
         writer_records.push(id);
         self.db.set_writer_index(signer, interval, &writer_records);
