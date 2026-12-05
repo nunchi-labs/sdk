@@ -21,7 +21,11 @@ use commonware_storage::{
     Context as StorageContext,
 };
 use commonware_utils::channel::{fallible::OneshotExt, mpsc, oneshot};
-use futures::future;
+use futures::{
+    future::{self, BoxFuture},
+    stream::FuturesUnordered,
+    StreamExt,
+};
 use nunchi_common::{QmdbBackend, QmdbDatabaseSet, QmdbOperation, QmdbOperationCfg};
 use rand::Rng;
 use std::{
@@ -170,8 +174,14 @@ impl Policy for EngineMessage {
     type Overflow = EnginePending;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        if !message.response_closed() {
-            overflow.0.push_back(message);
+        match message {
+            // Drop incoming peer serve requests under mailbox pressure so they
+            // cannot grow overflow memory without bound or starve Deliver work.
+            EngineMessage::Produce { .. } => {}
+            EngineMessage::Deliver { .. } if !message.response_closed() => {
+                overflow.0.push_back(message);
+            }
+            EngineMessage::Deliver { .. } => {}
         }
     }
 }
@@ -395,6 +405,14 @@ enum MailboxAction {
     Cancel(SyncRequest),
 }
 
+async fn poll_pool(pool: &mut FuturesUnordered<BoxFuture<'static, ()>>) {
+    if pool.is_empty() {
+        future::pending::<()>().await;
+    } else {
+        let _ = pool.next().await;
+    }
+}
+
 /// P2P QMDB resolver that decodes variable-value operations with explicit bounds.
 pub struct Actor<E, P, D, B>
 where
@@ -405,9 +423,12 @@ where
 {
     context: ContextCell<E>,
     config: Config<E, P, D, B>,
+    cancel_tx: ActorSender<Message<E>>,
     mailbox_rx: actor_mailbox::Receiver<Message<E>>,
     state: State<E>,
     pending: BTreeMap<SyncRequest, Vec<PendingSubscriber>>,
+    serves: FuturesUnordered<BoxFuture<'static, ()>>,
+    work: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 impl<E, P, D, B> Actor<E, P, D, B>
@@ -422,14 +443,18 @@ where
         let state = config.database.take().map_or(State::NoDb, State::HasDb);
         let (mailbox_tx, mailbox_rx) =
             actor_mailbox::new(context.child("mailbox"), config.mailbox_size);
+        let cancel_tx = mailbox_tx.clone();
         let mailbox = Mailbox::new(mailbox_tx);
         (
             Self {
                 context: ContextCell::new(context),
                 config,
+                cancel_tx,
                 mailbox_rx,
                 state,
                 pending: BTreeMap::new(),
+                serves: FuturesUnordered::new(),
+                work: FuturesUnordered::new(),
             },
             mailbox,
         )
@@ -470,10 +495,19 @@ where
         select_loop! {
             self.context,
             on_start => {
-                self.pending.retain(|_, subscribers| {
+                let mut cancelled = Vec::new();
+                self.pending.retain(|request, subscribers| {
                     subscribers.retain(|subscriber| !subscriber.is_closed());
-                    !subscribers.is_empty()
+                    if subscribers.is_empty() {
+                        cancelled.push(*request);
+                        false
+                    } else {
+                        true
+                    }
                 });
+                if !cancelled.is_empty() {
+                    resolver_mailbox.retain(move |key, _| !cancelled.contains(key));
+                }
                 let mailbox_message = async {
                     match self.mailbox_rx.recv().await {
                         Some(message) => Some(message),
@@ -483,6 +517,8 @@ where
             },
             on_stopped => return,
             _ = &mut resolver_task => return,
+            _ = poll_pool(&mut self.serves) => {},
+            _ = poll_pool(&mut self.work) => {},
             Some(message) = mailbox_message else continue => {
                 match self.handle_mailbox_message(message) {
                     MailboxAction::None => {}
@@ -496,10 +532,10 @@ where
             },
             Some(message) = handler_rx.recv() else return => match message {
                 EngineMessage::Deliver { key, value, response } => {
-                    self.handle_deliver(key, value, response).await;
+                    self.handle_deliver(key, value, response);
                 }
                 EngineMessage::Produce { key, response } => {
-                    self.handle_produce(key, response).await;
+                    self.handle_produce(key, response);
                 }
             },
         }
@@ -514,6 +550,15 @@ where
                 MailboxAction::None
             }
             Message::GetOperations { request, response } => {
+                if response.is_closed() {
+                    return MailboxAction::None;
+                }
+                let cancel_tx = self.cancel_tx.clone();
+                let watched = response.clone();
+                self.work.push(Box::pin(async move {
+                    watched.closed().await;
+                    let _ = cancel_tx.enqueue(Message::CancelOperations { request });
+                }));
                 if let Some(subscribers) = self.pending.get_mut(&request) {
                     subscribers.retain(|subscriber| !subscriber.is_closed());
                     if !subscribers.is_empty() {
@@ -546,7 +591,7 @@ where
         true
     }
 
-    async fn handle_deliver(
+    fn handle_deliver(
         &mut self,
         key: SyncRequest,
         value: Bytes,
@@ -558,8 +603,7 @@ where
             return;
         };
         subscribers.retain(|subscriber| !subscriber.is_closed());
-        let waiting = !subscribers.is_empty();
-        if !waiting {
+        if subscribers.is_empty() {
             self.pending.remove(&key);
             return;
         }
@@ -576,43 +620,67 @@ where
             }
         };
 
-        // Hand each waiter this candidate and keep its channel. `Feedback::reject` waits
-        // on that channel for another peer. Dropping it makes the sync engine return
-        // `InvalidResponse` and abandon the target.
-        let senders = subscribers.to_vec();
+        // Hand each ready waiter this candidate without blocking the actor loop.
+        // If a subscriber's single-slot channel is full, defer its send onto
+        // `self.work` so no candidate or resolver feedback is dropped.
         let mut verdicts = Vec::new();
-        for sender in senders {
+        let mut deferred = Vec::new();
+        for subscriber in subscribers.iter() {
             let (verdict_tx, verdict_rx) = oneshot::channel();
-            if sender.send((decoded.clone(), verdict_tx)).await.is_ok() {
-                verdicts.push(verdict_rx);
+            match subscriber.try_send((decoded.clone(), verdict_tx)) {
+                Ok(()) => verdicts.push(verdict_rx),
+                Err(mpsc::error::TrySendError::Full(payload)) => {
+                    deferred.push((subscriber.clone(), payload, verdict_rx));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
-        if verdicts.is_empty() {
+        subscribers.retain(|subscriber| !subscriber.is_closed());
+        if subscribers.is_empty() {
             self.pending.remove(&key);
+        }
+        if verdicts.is_empty() && deferred.is_empty() {
             return;
         }
 
-        let mut judged = false;
-        let mut peer_valid = true;
-        for verdict in verdicts {
-            if let Ok(approved) = verdict.await {
+        self.work.push(Box::pin(async move {
+            let immediate = async {
+                let mut results = Vec::with_capacity(verdicts.len());
+                for verdict in verdicts {
+                    if let Ok(approved) = verdict.await {
+                        results.push(approved);
+                    }
+                }
+                results
+            };
+            let delayed = future::join_all(deferred.into_iter().map(
+                |(sender, payload, verdict)| async move {
+                    if sender.send(payload).await.is_err() {
+                        return None;
+                    }
+                    verdict.await.ok()
+                },
+            ));
+            let (immediate_results, delayed_results) = future::join(immediate, delayed).await;
+            let mut judged = false;
+            let mut peer_valid = true;
+            for approved in immediate_results
+                .into_iter()
+                .chain(delayed_results.into_iter().flatten())
+            {
                 judged = true;
                 peer_valid &= approved;
             }
-        }
-
-        if let Some(subscribers) = self.pending.get_mut(&key) {
-            subscribers.retain(|subscriber| !subscriber.is_closed());
-            if subscribers.is_empty() {
-                self.pending.remove(&key);
+            if judged {
+                feedback_tx.send_lossy(peer_valid);
             }
-        }
-        if judged {
-            feedback_tx.send_lossy(peer_valid);
-        }
+        }));
     }
 
-    async fn handle_produce(&mut self, key: SyncRequest, response: oneshot::Sender<Bytes>) {
+    fn handle_produce(&mut self, key: SyncRequest, response: oneshot::Sender<Bytes>) {
+        if response.is_closed() || self.serves.len() >= self.config.mailbox_size.get() {
+            return;
+        }
         let State::HasDb(database) = &self.state else {
             return;
         };
@@ -621,10 +689,13 @@ where
                 return;
             }
         }
-        let Ok((payload, _feedback_tx)) = database.serve(key).await else {
-            return;
-        };
-        response.send_lossy(payload.encode());
+        let database = database.clone();
+        self.serves.push(Box::pin(async move {
+            let Ok((payload, _feedback_tx)) = database.serve(key).await else {
+                return;
+            };
+            response.send_lossy(payload.encode());
+        }));
     }
 }
 
@@ -955,14 +1026,25 @@ mod tests {
     }
 
     #[test]
-    fn engine_pending_skips_closed_responses() {
+    fn engine_pending_drops_produce_and_closed_delivers() {
         let mut overflow = EnginePending::default();
-        let (tx, rx) = oneshot::channel();
-        drop(rx);
+        let (tx, _rx) = oneshot::channel();
         Policy::handle(
             &mut overflow,
             EngineMessage::Produce {
                 key: test_request_at(Location::new(1)),
+                response: tx,
+            },
+        );
+        assert!(overflow.is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        Policy::handle(
+            &mut overflow,
+            EngineMessage::Deliver {
+                key: test_request_at(Location::new(1)),
+                value: Bytes::new(),
                 response: tx,
             },
         );
@@ -1027,9 +1109,8 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let (mut actor, _mailbox) = TestActor::new(context.child("actor"), test_config(None));
             let (response_tx, response_rx) = oneshot::channel();
-            actor
-                .handle_produce(test_request_at(Location::new(1)), response_tx)
-                .await;
+            actor.handle_produce(test_request_at(Location::new(1)), response_tx);
+            assert!(actor.serves.is_empty());
             assert!(response_rx.await.is_err());
         });
     }
@@ -1044,9 +1125,8 @@ mod tests {
             assert!(matches!(action, MailboxAction::None));
 
             let (response_tx, response_rx) = oneshot::channel();
-            actor
-                .handle_produce(test_request_at(op_count), response_tx)
-                .await;
+            actor.handle_produce(test_request_at(op_count), response_tx);
+            while actor.serves.next().await.is_some() {}
 
             let payload = response_rx
                 .await
@@ -1069,7 +1149,8 @@ mod tests {
                 max_ops: NonZeroU64::new(1_000).unwrap(),
             };
             let (response_tx, response_rx) = oneshot::channel();
-            actor.handle_produce(request, response_tx).await;
+            actor.handle_produce(request, response_tx);
+            assert!(actor.serves.is_empty());
             assert!(response_rx.await.is_err());
         });
     }
@@ -1085,9 +1166,8 @@ mod tests {
             actor.pending.insert(request, vec![subscriber_tx]);
 
             let (ack_tx, ack_rx) = oneshot::channel();
-            actor
-                .handle_deliver(request, encoded_fetch_payload(), ack_tx)
-                .await;
+            actor.handle_deliver(request, encoded_fetch_payload(), ack_tx);
+            assert!(actor.work.is_empty());
             assert!(ack_rx.await.is_err());
         });
     }
@@ -1105,11 +1185,10 @@ mod tests {
             actor.pending.insert(request, vec![subscriber_tx]);
 
             let (ack_tx, ack_rx) = oneshot::channel();
+            actor.handle_deliver(request, encoded_boundary_payload(), ack_tx);
             futures::join!(
                 async {
-                    actor
-                        .handle_deliver(request, encoded_boundary_payload(), ack_tx)
-                        .await;
+                    while actor.work.next().await.is_some() {}
                     assert!(ack_rx.await.unwrap());
                 },
                 async {
@@ -1131,9 +1210,7 @@ mod tests {
             actor.pending.insert(request, vec![subscriber_tx]);
 
             let (ack_tx, ack_rx) = oneshot::channel();
-            actor
-                .handle_deliver(request, Bytes::from_static(b"not-a-response"), ack_tx)
-                .await;
+            actor.handle_deliver(request, Bytes::from_static(b"not-a-response"), ack_tx);
             assert!(!ack_rx.await.unwrap());
             assert!(actor.pending.contains_key(&request));
         });
@@ -1150,13 +1227,13 @@ mod tests {
             actor.pending.insert(request, vec![sub1_tx, sub2_tx]);
 
             let (ack_tx, ack_rx) = oneshot::channel();
+            actor.handle_deliver(request, encoded_fetch_payload(), ack_tx);
             futures::join!(
                 async {
-                    actor
-                        .handle_deliver(request, encoded_fetch_payload(), ack_tx)
-                        .await;
+                    while actor.work.next().await.is_some() {}
                     assert!(!ack_rx.await.unwrap());
                     // The rejecting waiter is still attached, so a later candidate can arrive.
+                    assert!(!actor.should_cancel_request(&request));
                     assert_eq!(actor.pending.get(&request).map(Vec::len), Some(1));
                     actor.pending.remove(&request);
                 },
@@ -1187,9 +1264,11 @@ mod tests {
 
             futures::join!(
                 async {
-                    actor.handle_deliver(request, first, first_ack_tx).await;
+                    actor.handle_deliver(request, first, first_ack_tx);
+                    while actor.work.next().await.is_some() {}
                     assert!(!first_ack_rx.await.unwrap());
-                    actor.handle_deliver(request, second, second_ack_tx).await;
+                    actor.handle_deliver(request, second, second_ack_tx);
+                    while actor.work.next().await.is_some() {}
                     assert!(second_ack_rx.await.unwrap());
                 },
                 async {
@@ -1218,8 +1297,11 @@ mod tests {
             actor.pending.insert(request, vec![sub1_tx, sub2_tx]);
 
             let (ack_tx, ack_rx) = oneshot::channel();
+            actor.handle_deliver(request, encoded_fetch_payload(), ack_tx);
             futures::join!(
-                actor.handle_deliver(request, encoded_fetch_payload(), ack_tx),
+                async {
+                    while actor.work.next().await.is_some() {}
+                },
                 async {
                     let fetch = sub1_rx.recv().await.unwrap();
                     drop(fetch);
@@ -1235,17 +1317,126 @@ mod tests {
     }
 
     #[test]
+    fn deliver_does_not_block_other_deliveries() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let req1 = test_request_at(Location::new(1));
+            let req2 = test_request_at(Location::new(2));
+
+            let (sub1_tx, mut sub1_rx) = test_subscriber();
+            let (sub2_tx, mut sub2_rx) = test_subscriber();
+            actor.pending.insert(req1, vec![sub1_tx]);
+            actor.pending.insert(req2, vec![sub2_tx]);
+
+            let (ack1_tx, ack1_rx) = oneshot::channel();
+            let (ack2_tx, ack2_rx) = oneshot::channel();
+            // Deliver for req1 first, then immediately deliver req2 without
+            // waiting for sub1's verdict.
+            actor.handle_deliver(req1, encoded_fetch_payload(), ack1_tx);
+            actor.handle_deliver(req2, encoded_fetch_payload(), ack2_tx);
+
+            // sub2 can receive and approve req2 while sub1 has not even read req1 yet.
+            let (_resp2, verdict2) = sub2_rx.recv().await.expect("req2 delivered immediately");
+            SyncFeedback::new(verdict2, sub2_rx).accept();
+            let _ = actor.work.next().await;
+            assert!(ack2_rx.await.unwrap());
+
+            let (_resp1, verdict1) = sub1_rx.recv().await.expect("req1 still available");
+            SyncFeedback::new(verdict1, sub1_rx).accept();
+            let _ = actor.work.next().await;
+            assert!(ack1_rx.await.unwrap());
+        });
+    }
+
+    #[test]
+    fn deliver_while_subscriber_channel_full_delivers_next_candidate_after_reject() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let request = test_request_at(Location::new(1));
+
+            let (sub_tx, mut sub_rx) = test_subscriber();
+            actor.pending.insert(request, vec![sub_tx]);
+
+            let (ack1_tx, ack1_rx) = oneshot::channel();
+            let (ack2_tx, ack2_rx) = oneshot::channel();
+            // Deliver a second candidate before the subscriber has read the first,
+            // filling the single-slot subscriber channel.
+            actor.handle_deliver(request, encoded_fetch_payload(), ack1_tx);
+            actor.handle_deliver(request, encoded_fetch_payload(), ack2_tx);
+
+            let (_first_resp, first_verdict) = sub_rx.recv().await.expect("first candidate");
+            let retry = SyncFeedback::new(first_verdict, sub_rx).reject();
+            let work = async { while actor.work.next().await.is_some() {} };
+            let ((), ()) = future::join(
+                async {
+                    let (_second_resp, second_feedback) =
+                        retry.await.expect("second candidate should not be dropped");
+                    second_feedback.accept();
+                },
+                work,
+            )
+            .await;
+
+            assert!(!ack1_rx.await.unwrap());
+            assert!(ack2_rx.await.unwrap());
+        });
+    }
+
+    #[test]
+    fn post_reject_subscriber_drop_enqueues_cancellation() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let request = test_request_at(Location::new(1));
+
+            let (sub_tx, mut sub_rx) = test_subscriber();
+            let action = actor.handle_mailbox_message(Message::GetOperations {
+                request,
+                response: sub_tx,
+            });
+            assert!(matches!(action, MailboxAction::Fetch(key) if key == request));
+
+            let (ack_tx, ack_rx) = oneshot::channel();
+            actor.handle_deliver(request, encoded_fetch_payload(), ack_tx);
+
+            let (_resp, verdict) = sub_rx.recv().await.expect("first candidate");
+            // Reject the candidate, then drop the subscriber while waiting for retry.
+            let feedback = SyncFeedback::new(verdict, sub_rx);
+            {
+                let retry = feedback.reject();
+                futures::pin_mut!(retry);
+                assert!(futures::poll!(retry.as_mut()).is_pending());
+            }
+
+            while actor.work.next().await.is_some() {}
+            assert!(!ack_rx.await.unwrap());
+
+            let cancel = actor
+                .mailbox_rx
+                .recv()
+                .await
+                .expect("cancellation should be enqueued when post-reject receiver drops");
+            assert!(matches!(
+                cancel,
+                Message::CancelOperations { request: key } if key == request
+            ));
+            assert!(matches!(
+                actor.handle_mailbox_message(cancel),
+                MailboxAction::Cancel(key) if key == request
+            ));
+            assert!(!actor.pending.contains_key(&request));
+        });
+    }
+
+    #[test]
     fn deliver_without_pending_subscribers_is_unjudged() {
         deterministic::Runner::default().start(|context| async move {
             let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
             let (ack_tx, ack_rx) = oneshot::channel();
-            actor
-                .handle_deliver(
-                    test_request_at(Location::new(1)),
-                    Bytes::from_static(b"late-response"),
-                    ack_tx,
-                )
-                .await;
+            actor.handle_deliver(
+                test_request_at(Location::new(1)),
+                Bytes::from_static(b"late-response"),
+                ack_tx,
+            );
             assert!(ack_rx.await.is_err());
         });
     }

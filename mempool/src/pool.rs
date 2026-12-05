@@ -5,7 +5,8 @@ use crate::status::{StatusCache, TxStatus};
 use crate::tx::PoolTransaction;
 use commonware_cryptography::sha256::Digest;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -30,6 +31,11 @@ pub(crate) struct Pool<T: PoolTransaction> {
     /// Lane -> index in `ready_lanes`, for O(1) removal.
     ready_positions: HashMap<T::NonceKey, usize>,
     ready_counts: HashMap<T::NonceKey, usize>,
+    /// Lane -> current `(has_gapped_tail, queue_len)` key in `eviction_order`.
+    eviction_keys: HashMap<T::NonceKey, (bool, usize)>,
+    /// Eviction priority order: gapped lanes before fully-ready lanes, then
+    /// largest queue length, then smallest lane key (highest entry evicted).
+    eviction_order: BTreeSet<(bool, usize, Reverse<T::NonceKey>)>,
     total_ready_count: usize,
     ready_cursor: usize,
     /// Highest finalized height reported so far.
@@ -51,6 +57,8 @@ impl<T: PoolTransaction> Pool<T> {
             ready_lanes: Vec::new(),
             ready_positions: HashMap::new(),
             ready_counts: HashMap::new(),
+            eviction_keys: HashMap::new(),
+            eviction_order: BTreeSet::new(),
             total_ready_count: 0,
             ready_cursor: 0,
             last_height: 0,
@@ -79,15 +87,15 @@ impl<T: PoolTransaction> Pool<T> {
     }
 
     pub fn check_stateless(tx: &T, config: &PoolConfig) -> Result<(), AdmissionError> {
-        if let Err(err) = tx.verify() {
-            return Err(AdmissionError::InvalidSignature(err.to_string()));
-        }
         let size = tx.encoded_size();
         if size > config.max_tx_bytes {
             return Err(AdmissionError::TxTooLarge {
                 size,
                 max: config.max_tx_bytes,
             });
+        }
+        if let Err(err) = tx.verify() {
+            return Err(AdmissionError::InvalidSignature(err.to_string()));
         }
         Ok(())
     }
@@ -281,6 +289,39 @@ impl<T: PoolTransaction> Pool<T> {
         self.record_stats();
     }
 
+    /// Seed the pool's known height and committed lane nonces from persisted
+    /// chain state (for example on node restart or after state sync).
+    pub fn seed_state(&mut self, height: u64, lane_nonces: Vec<(T::NonceKey, u64)>) {
+        if height > self.last_height {
+            self.last_height = height;
+        }
+        if height > self.last_ttl_scan {
+            self.last_ttl_scan = height;
+        }
+        let mut touched = HashSet::new();
+        for (account, new_nonce) in lane_nonces {
+            let committed = self.committed_nonces.entry(account.clone()).or_insert(0);
+            if new_nonce <= *committed {
+                continue;
+            }
+            *committed = new_nonce;
+            touched.insert(account.clone());
+            while let Some(queue) = self.queues.get(&account) {
+                let Some((&nonce, _)) = queue.first_key_value() else {
+                    break;
+                };
+                if nonce >= new_nonce {
+                    break;
+                }
+                self.remove_entry(&account, nonce, DropReason::StaleNonce);
+            }
+        }
+        for account in touched {
+            self.refresh_ready(&account);
+        }
+        self.record_stats();
+    }
+
     pub fn status_of(&self, digest: &Digest) -> Option<TxStatus> {
         self.status.get(digest)
     }
@@ -337,10 +378,7 @@ impl<T: PoolTransaction> Pool<T> {
                     .insert(account.clone(), self.ready_lanes.len());
                 self.ready_lanes.push(account.clone());
             }
-            return;
-        }
-
-        if let Some(position) = self.ready_positions.remove(account) {
+        } else if let Some(position) = self.ready_positions.remove(account) {
             self.ready_lanes.swap_remove(position);
             if let Some(moved) = self.ready_lanes.get(position) {
                 self.ready_positions.insert(moved.clone(), position);
@@ -350,6 +388,27 @@ impl<T: PoolTransaction> Pool<T> {
             } else {
                 self.ready_cursor %= self.ready_lanes.len();
             }
+        }
+
+        self.refresh_eviction(account, new_count);
+    }
+
+    fn refresh_eviction(&mut self, account: &T::NonceKey, ready_count: usize) {
+        let new_key = self
+            .queues
+            .get(account)
+            .map(|queue| (queue.len() > ready_count, queue.len()));
+        if self.eviction_keys.get(account).copied() == new_key {
+            return;
+        }
+        if let Some((old_gapped, old_len)) = self.eviction_keys.remove(account) {
+            self.eviction_order
+                .remove(&(old_gapped, old_len, Reverse(account.clone())));
+        }
+        if let Some((gapped, len)) = new_key {
+            self.eviction_keys.insert(account.clone(), (gapped, len));
+            self.eviction_order
+                .insert((gapped, len, Reverse(account.clone())));
         }
     }
 
@@ -380,29 +439,62 @@ impl<T: PoolTransaction> Pool<T> {
     }
 
     /// Make room for an incoming transaction by evicting the highest-nonce
-    /// entry from the largest lane queue
+    /// entry from the highest-priority eviction lane in O(log L) time.
+    ///
+    /// Lanes with unexecutable gapped tails are always evicted before
+    /// fully-ready lanes. Incoming gapped transactions cannot evict
+    /// executable transactions from a fully-ready pool.
     fn evict_for(
         &mut self,
         incoming_account: &T::NonceKey,
         incoming_nonce: u64,
     ) -> Result<(), AdmissionError> {
-        let victim = self
-            .queues
-            .iter()
-            // On equal lengths, prefer the smaller account id
-            .max_by(|(a_id, a), (b_id, b)| a.len().cmp(&b.len()).then_with(|| b_id.cmp(a_id)))
-            .map(|(id, queue)| {
-                let (&nonce, _) = queue.last_key_value().expect("queues are never empty");
-                (id.clone(), nonce)
-            });
-        let Some((victim_account, victim_nonce)) = victim else {
+        let Some(&(victim_gapped, victim_len, Reverse(ref victim_account))) =
+            self.eviction_order.last()
+        else {
             return Err(AdmissionError::PoolFull);
         };
+        let victim_account = victim_account.clone();
+
+        let committed = self.committed_nonce(incoming_account);
+        let ready = self
+            .ready_counts
+            .get(incoming_account)
+            .copied()
+            .unwrap_or(0);
+        let incoming_is_ready = committed
+            .checked_add(ready as u64)
+            .is_some_and(|next| incoming_nonce == next);
+
+        // Never evict an executable transaction to admit an unexecutable gapped one.
+        if !incoming_is_ready && !victim_gapped {
+            return Err(AdmissionError::PoolFull);
+        }
+
+        let victim_nonce = *self
+            .queues
+            .get(&victim_account)
+            .expect("eviction order matches queues")
+            .last_key_value()
+            .expect("queues are never empty")
+            .0;
+
         // Refuse rather than churn: if the incoming transaction would itself
         // be the next eviction victim, admitting it gains nothing.
         if victim_account == *incoming_account && incoming_nonce >= victim_nonce {
             return Err(AdmissionError::PoolFull);
         }
+
+        // Prevent gapped lanes from churning out other gapped lanes of equal or
+        // smaller queue depth regardless of lane key ordering.
+        let incoming_len = self.queues.get(incoming_account).map_or(0, BTreeMap::len);
+        if !incoming_is_ready && victim_gapped && victim_account != *incoming_account {
+            let projected_len = incoming_len + 1;
+            if victim_len <= projected_len {
+                return Err(AdmissionError::PoolFull);
+            }
+        }
+
         self.remove_entry(&victim_account, victim_nonce, DropReason::Evicted);
         Ok(())
     }
