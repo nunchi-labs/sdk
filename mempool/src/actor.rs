@@ -4,7 +4,7 @@ use crate::metrics::{MempoolMetrics, SubmitSource};
 use crate::pool::Pool;
 use crate::status::TxStatus;
 use crate::tx::PoolTransaction;
-use commonware_codec::{Encode, Read};
+use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{sha256::Digest, PublicKey};
 use commonware_macros::select_loop;
 use commonware_p2p::{Receiver, Recipients, Sender};
@@ -34,6 +34,10 @@ enum Message<T: PoolTransaction> {
         digests: Vec<Digest>,
         lane_nonces: Vec<(T::NonceKey, u64)>,
         height: u64,
+    },
+    SeedState {
+        height: u64,
+        lane_nonces: Vec<(T::NonceKey, u64)>,
     },
     Status {
         digest: Digest,
@@ -212,6 +216,25 @@ impl<T: PoolTransaction> MempoolHandle<T> {
             warn!(
                 height,
                 "mempool mailbox closed; finalization report was not applied"
+            );
+        }
+    }
+
+    /// Seed the pool's known height and committed lane nonces from persisted
+    /// chain state (for example on startup or after state sync).
+    pub async fn seed_state(&self, height: u64, lane_nonces: Vec<(T::NonceKey, u64)>) {
+        let mut sender = self.sender.clone();
+        if sender
+            .send(Message::SeedState {
+                height,
+                lane_nonces,
+            })
+            .await
+            .is_err()
+        {
+            warn!(
+                height,
+                "mempool mailbox closed; state seed was not applied"
             );
         }
     }
@@ -426,6 +449,12 @@ where
                         .observe(started.elapsed().as_secs_f64());
                 }
             }
+            Message::SeedState {
+                height,
+                lane_nonces,
+            } => {
+                self.mempool.pool.seed_state(height, lane_nonces);
+            }
             Message::Status { digest, responder } => {
                 let _ = responder.send(self.mempool.pool.status_of(&digest));
             }
@@ -472,12 +501,30 @@ where
         }
     }
 
-    fn handle_network<P>(&mut self, peer: P, mut bytes: commonware_runtime::IoBuf)
+    fn handle_network<P>(&mut self, peer: P, bytes: commonware_runtime::IoBuf)
     where
         P: PublicKey,
         T: Read<Cfg = ()>,
     {
-        match T::read_cfg(&mut bytes, &()) {
+        let max_tx_bytes = self.mempool.pool.config().max_tx_bytes;
+        if bytes.len() > max_tx_bytes {
+            let result = Err(AdmissionError::TxTooLarge {
+                size: bytes.len(),
+                max: max_tx_bytes,
+            });
+            if let Some(metrics) = self.mempool.metrics.get() {
+                metrics.submitted(SubmitSource::P2p, 1);
+            }
+            self.record_submission_result(&result);
+            debug!(
+                ?peer,
+                size = bytes.len(),
+                max = max_tx_bytes,
+                "rejected oversized gossiped transaction before decode"
+            );
+            return;
+        }
+        match T::decode_cfg(bytes, &()) {
             Ok(tx) => {
                 if let Some(metrics) = self.mempool.metrics.get() {
                     metrics.submitted(SubmitSource::P2p, 1);

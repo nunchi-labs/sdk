@@ -55,6 +55,86 @@ fn rejects_oversized_transaction() {
 }
 
 #[test]
+fn rejects_oversized_before_signature_verification() {
+    let mut pool = pool(small_config());
+    let mut big_invalid = tx(1, 0, 10);
+    big_invalid.size = 1_001;
+    big_invalid.valid = false;
+    assert!(matches!(
+        pool.admit(big_invalid),
+        Err(AdmissionError::TxTooLarge { size: 1_001, .. })
+    ));
+}
+
+#[test]
+fn gapped_tx_cannot_evict_ready_pool_and_ready_tx_evicts_gapped_first() {
+    let mut pool = pool(small_config());
+    pool.admit(tx(1, 0, 10)).unwrap();
+    pool.admit(tx(2, 0, 20)).unwrap();
+    pool.admit(tx(3, 0, 30)).unwrap();
+    pool.admit(tx(4, 0, 40)).unwrap();
+
+    // A gapped transaction must not evict executable ready transactions.
+    assert_eq!(pool.admit(tx(5, 9, 59)), Err(AdmissionError::PoolFull));
+    let ids: Vec<u64> = pool.pending(10).iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![10, 20, 30, 40]);
+
+    // Conversely, if a pool holds gapped transactions, a ready transaction
+    // evicts a gapped lane ahead of any larger ready lane.
+    let mut gapped_pool = pool_with_gapped_and_ready();
+    gapped_pool.admit(tx(3, 0, 30)).unwrap();
+    assert_eq!(
+        gapped_pool.status_of(&digest(29)),
+        Some(TxStatus::Dropped {
+            reason: DropReason::Evicted
+        })
+    );
+    let ids: Vec<u64> = gapped_pool.pending(10).iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![10, 11, 12, 30]);
+}
+
+fn pool_with_gapped_and_ready() -> Pool<TestTx> {
+    let mut p = pool(small_config());
+    p.admit(tx(1, 0, 10)).unwrap();
+    p.admit(tx(1, 1, 11)).unwrap();
+    p.admit(tx(1, 2, 12)).unwrap();
+    p.admit(tx(2, 9, 29)).unwrap();
+    p
+}
+
+#[test]
+fn seed_state_advances_height_and_prunes_stale_nonces() {
+    let mut pool = pool(small_config());
+    pool.admit(tx(1, 0, 10)).unwrap();
+    pool.admit(tx(1, 1, 11)).unwrap();
+    pool.admit(tx(1, 2, 12)).unwrap();
+
+    pool.seed_state(50, vec![(1, 2)]);
+    assert_eq!(
+        pool.status_of(&digest(10)),
+        Some(TxStatus::Dropped {
+            reason: DropReason::StaleNonce
+        })
+    );
+    assert_eq!(
+        pool.status_of(&digest(11)),
+        Some(TxStatus::Dropped {
+            reason: DropReason::StaleNonce
+        })
+    );
+    assert_eq!(pool.status_of(&digest(12)), Some(TxStatus::Pending));
+    assert_eq!(
+        pool.admit(tx(1, 1, 99)),
+        Err(AdmissionError::StaleNonce {
+            nonce: 1,
+            committed: 2
+        })
+    );
+    let ids: Vec<u64> = pool.pending(10).iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![12]);
+}
+
+#[test]
 fn rejects_duplicate_digest() {
     let mut pool = pool(PoolConfig::default());
     pool.admit(tx(1, 0, 10)).unwrap();
