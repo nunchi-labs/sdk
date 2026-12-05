@@ -78,12 +78,13 @@ This repository will contain modules for building public and private blockchains
 
 ## Commonware compatibility
 
-This workspace pins `commonware-*` crates to **2026.9.0**.
+This workspace pins `commonware-*` crates to **2026.11.0**.
 
 When upgrading nodes:
 
 * Do not run mixed commonware versions in the same peer set (marshal coding / ZODA shards and other wire formats are not interchangeable).
-* Mid-sync glue metadata from v2026.7.0 cannot resume after upgrading to v2026.9.0; clear or re-sync any node that crashed mid state-sync before the bump.
+* Commonware 2026.11.0 replaces QMDB's `-merkle-journal` and `-merkle-metadata` partitions with a `-frontier` pruning-boundary partition. Unpruned nodes rebuild the in-memory Merkle tree from `-log-journal` on startup, while nodes that already pruned their log on 2026.10.0 must clear storage and state-sync from peers.
+* Mid-sync glue metadata from v2026.7.0 cannot resume after upgrading to newer releases; clear or re-sync any node that crashed mid state-sync before the bump.
 * Fresh joining nodes can enable peer QMDB state sync with `state_sync = true`. Nunchi's resolver preserves Commonware's standard wire layout while decoding variable-value operations with the chain-wide 512 KiB value bound.
 
 ## Nunchi SDK MCP

@@ -200,6 +200,19 @@ fn max_operation_bytes_matches_commit_floor_layout() {
 }
 
 #[test]
+fn empty_sync_target_matches_fresh_database() {
+    deterministic::Runner::default().start(|context| async move {
+        let state = QmdbState::init(context, "empty-sync-target-test")
+            .await
+            .expect("init state");
+        assert_eq!(
+            QmdbState::<deterministic::Context>::empty_sync_target(),
+            state.sync_target()
+        );
+    });
+}
+
+#[test]
 fn state_commit_rejects_oversized_values() {
     deterministic::Runner::default().start(|context| async move {
         let mut state = QmdbState::init(context, "state-value-bound-test")
