@@ -71,16 +71,17 @@ fn resolve_manifest_path(path: PathBuf, manifest_dir: Option<&Path>) -> PathBuf 
     let Some(dir) = manifest_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
         return path;
     };
-    let joined = dir.join(&path);
-    if joined.exists() {
-        return joined;
-    }
     // Older manifests generated with a relative `--out` store paths that already include the
-    // manifest directory prefix (e.g. `testnet/validator-0.toml` inside `testnet/narae.toml`).
-    if path.starts_with(dir) {
-        return path;
+    // manifest directory prefix (e.g. `testnet/validator-0.toml` inside `testnet/narae.toml`
+    // or `/abs/path/testnet/narae.toml`). Strip the duplicated prefix before joining.
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if dir.ends_with(parent) {
+            if let Ok(rest) = path.strip_prefix(parent) {
+                return dir.join(rest);
+            }
+        }
     }
-    joined
+    dir.join(path)
 }
 
 #[cfg(test)]
@@ -88,26 +89,49 @@ mod tests {
     use super::*;
     use nunchi_coins_chain::testnet::{IndexerManifest, ManifestNode};
 
-    #[test]
-    fn resolve_manifest_path_does_not_double_prefix_relative_manifest_dir() {
-        let manifest = LocalTestnetManifest {
+    fn sample_manifest(config_path: &str) -> LocalTestnetManifest {
+        LocalTestnetManifest {
             chain: "coins-chain".to_string(),
             executable_path: PathBuf::from("/usr/local/bin/coins-chain-node"),
             indexer: IndexerManifest::default(),
             nodes: vec![ManifestNode {
                 name: "validator-0".to_string(),
-                config_path: PathBuf::from("testnet/validator-0.toml"),
+                config_path: PathBuf::from(config_path),
                 port: 30_000,
                 rpc_port: 8_545,
                 metrics_port: 9_090,
                 data_dir: PathBuf::from("testnet/validator-0"),
             }],
-        };
+        }
+    }
 
-        let config = Config::from_manifest(manifest, Some(Path::new("testnet")));
+    #[test]
+    fn resolve_manifest_path_does_not_double_prefix_relative_or_absolute_manifest_dir() {
+        let relative = Config::from_manifest(
+            sample_manifest("testnet/validator-0.toml"),
+            Some(Path::new("testnet")),
+        );
         assert_eq!(
-            config.nodes[0].args,
+            relative.nodes[0].args,
             vec!["--config", "testnet/validator-0.toml"]
+        );
+
+        let absolute = Config::from_manifest(
+            sample_manifest("testnet/validator-0.toml"),
+            Some(Path::new("/tmp/work/testnet")),
+        );
+        assert_eq!(
+            absolute.nodes[0].args,
+            vec!["--config", "/tmp/work/testnet/validator-0.toml"]
+        );
+
+        let nested = Config::from_manifest(
+            sample_manifest("nodes/validator-0.toml"),
+            Some(Path::new("/tmp/work/testnet")),
+        );
+        assert_eq!(
+            nested.nodes[0].args,
+            vec!["--config", "/tmp/work/testnet/nodes/validator-0.toml"]
         );
     }
 }

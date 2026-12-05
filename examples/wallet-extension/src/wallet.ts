@@ -214,6 +214,8 @@ export class Wallet {
   private submitQueue: Promise<void> = Promise.resolve();
   /** Serializes password checks so concurrent attempts cannot race the lockout counter. */
   private lockoutQueue: Promise<void> = Promise.resolve();
+  /** Serializes pending-approval snapshots so an older write cannot overwrite a newer one. */
+  private pendingPersistQueue: Promise<void> = Promise.resolve();
   /** Bumps on every accountsChanged broadcast so a late port snapshot cannot overwrite it. */
   private accountEpoch = 0;
   /** Next nonce to allocate per account when the chain has not caught up yet. */
@@ -1049,7 +1051,7 @@ export class Wallet {
       }
     }
     if (prunedPending) {
-      void this.persistPending();
+      await this.persistPending();
     }
   }
 
@@ -1057,27 +1059,33 @@ export class Wallet {
     await this.host.storageSet({ connectedSites: Array.from(this.connectedSites) });
   }
 
-  private async persistPending(): Promise<void> {
-    const connections: StoredConnection[] = [];
-    for (const [id, request] of this.pendingConnections) {
-      connections.push({ id, origin: request.origin, timestamp: request.timestamp, windowId: request.windowId });
-    }
-    const transactions: StoredTransaction[] = [];
-    for (const request of this.pendingTransactions.values()) {
-      transactions.push({
-        id: request.id,
-        origin: request.origin,
-        nonce: request.nonce,
-        coin: request.coin,
-        from: request.from,
-        to: request.to,
-        amount: request.amount,
-        timestamp: request.timestamp,
-        submit: request.submit,
-        windowId: request.windowId,
+  private persistPending(): Promise<void> {
+    const write = this.pendingPersistQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const connections: StoredConnection[] = [];
+        for (const [id, request] of this.pendingConnections) {
+          connections.push({ id, origin: request.origin, timestamp: request.timestamp, windowId: request.windowId });
+        }
+        const transactions: StoredTransaction[] = [];
+        for (const request of this.pendingTransactions.values()) {
+          transactions.push({
+            id: request.id,
+            origin: request.origin,
+            nonce: request.nonce,
+            coin: request.coin,
+            from: request.from,
+            to: request.to,
+            amount: request.amount,
+            timestamp: request.timestamp,
+            submit: request.submit,
+            windowId: request.windowId,
+          });
+        }
+        await this.host.storageSet({ pendingConnections: connections, pendingTransactions: transactions });
       });
-    }
-    await this.host.storageSet({ pendingConnections: connections, pendingTransactions: transactions });
+    this.pendingPersistQueue = write;
+    return write;
   }
 
   private async getWalletState(): Promise<WalletState | null> {

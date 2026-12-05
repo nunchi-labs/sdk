@@ -1096,6 +1096,11 @@ describe("pending request caps, expiry, and lockout serialization", () => {
 
     const fresh = await send(harness.wallet, "GET_PENDING_REQUEST", popup, { requestId: freshId });
     expect(fresh.success).toBe(true);
+
+    // Startup pruning must have finished persisting before any new approval is written.
+    const stored = await harness.storage.get("pendingConnections");
+    const ids = (stored.pendingConnections as Array<{ id: string }>).map((item) => item.id);
+    expect(ids).toEqual([freshId]);
     harness.wallet.shutdown();
   });
 
