@@ -58,6 +58,7 @@ pub const LATEST: &str = "latest";
 /// `Bytes` limit is 2 MiB, which rejects artifacts the node is allowed to send.
 pub const MAX_UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DKG_OUTPUT_STATE_FILE: &str = "dkg-output.latest";
+const DKG_OUTPUT_STATE_MAGIC: [u8; 4] = *b"DKG2";
 const UPLOAD_PENDING: &str = "upload pending";
 const CONFLICT_SEED: &str = "conflicting seed";
 const CONFLICT_NOTARIZATION: &str = "conflicting notarization";
@@ -84,6 +85,13 @@ pub enum Kind {
     Finalization = 2,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedDkgOutput {
+    pub epoch: Epoch,
+    pub output: DkgOutput,
+    pub carried_forward: bool,
+}
+
 pub struct Store {
     seeds: BTreeMap<Round, Seed>,
     notarizations: BTreeMap<ArtifactKey, Notarized>,
@@ -102,6 +110,7 @@ impl Store {
         initial_epoch: Epoch,
         initial_scheme: Scheme,
         initial_output: Option<DkgOutput>,
+        carried_forward: bool,
     ) -> Self {
         Self {
             seeds: BTreeMap::new(),
@@ -113,7 +122,12 @@ impl Store {
             finalized_height_to_key: BTreeMap::new(),
             blocks_by_digest: BTreeMap::new(),
             max_observed_epoch: initial_epoch,
-            verifier: VerifierState::new(initial_epoch, initial_scheme, initial_output),
+            verifier: VerifierState::new(
+                initial_epoch,
+                initial_scheme,
+                initial_output,
+                carried_forward,
+            ),
         }
     }
 }
@@ -122,13 +136,23 @@ struct VerifierState {
     scheme: Scheme,
     latest_epoch: Epoch,
     output: Option<DkgOutput>,
+    // True when `output` was carried forward unchanged from an earlier epoch
+    // into `latest_epoch`, allowing a distinct reshared output for `latest_epoch`
+    // to replace it even after restart.
+    carried_forward: bool,
 }
 
 impl VerifierState {
-    fn new(initial_epoch: Epoch, initial_scheme: Scheme, output: Option<DkgOutput>) -> Self {
+    fn new(
+        initial_epoch: Epoch,
+        initial_scheme: Scheme,
+        output: Option<DkgOutput>,
+        carried_forward: bool,
+    ) -> Self {
         Self {
             scheme: initial_scheme,
             latest_epoch: initial_epoch,
+            carried_forward: carried_forward && output.is_some(),
             output,
         }
     }
@@ -142,7 +166,7 @@ impl VerifierState {
         epoch: Epoch,
         output: DkgOutput,
         max_observed_epoch: Epoch,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Option<bool>, &'static str> {
         if output.public().public() != self.scheme.identity() {
             return Err("DKG output changed the threshold identity");
         }
@@ -152,18 +176,30 @@ impl VerifierState {
             return Err("DKG output epoch is ahead of observed chain epochs");
         }
         if epoch < self.latest_epoch {
-            return Ok(false);
+            return Ok(None);
         }
-        if epoch == self.latest_epoch && self.output.as_ref() == Some(&output) {
-            return Ok(false);
-        }
-        if epoch == self.latest_epoch && self.output.is_some() {
-            return Err("conflicting DKG output for current epoch");
+        if epoch == self.latest_epoch {
+            if self.output.as_ref() == Some(&output) {
+                return Ok(None);
+            }
+            if self.output.is_some() && !self.carried_forward {
+                return Err("conflicting DKG output for current epoch");
+            }
+            self.output = Some(output);
+            self.carried_forward = false;
+            return Ok(Some(false));
         }
 
+        // Advancing into a newer observed epoch with the identical prior output
+        // may be either a carry-forward after a failed transition or a replay of
+        // the public previous output. Advance and persist `latest_epoch`, but
+        // keep `carried_forward = true` so a distinct reshared output for this
+        // epoch is not locked out.
+        let carried_forward = self.output.as_ref() == Some(&output);
         self.output = Some(output);
         self.latest_epoch = epoch;
-        Ok(true)
+        self.carried_forward = carried_forward;
+        Ok(Some(carried_forward))
     }
 }
 
@@ -183,7 +219,7 @@ impl Indexer {
     pub fn new(identity: Identity, participants: NonZeroU32) -> Self {
         let namespace = union(NAMESPACE, b"_CONSENSUS");
         let scheme = Scheme::certificate_verifier(&namespace, identity);
-        Self::from_scheme(participants, Epoch::zero(), scheme, None)
+        Self::from_scheme(participants, Epoch::zero(), scheme, None, false)
     }
 
     pub fn new_from_output(output: DkgOutput, participants: NonZeroU32) -> Self {
@@ -193,7 +229,19 @@ impl Indexer {
     pub fn new_from_output_at(epoch: Epoch, output: DkgOutput, participants: NonZeroU32) -> Self {
         let namespace = union(NAMESPACE, b"_CONSENSUS");
         let scheme = Scheme::certificate_verifier(&namespace, *output.public().public());
-        Self::from_scheme(participants, epoch, scheme, Some(output))
+        Self::from_scheme(participants, epoch, scheme, Some(output), false)
+    }
+
+    pub fn new_from_persisted(state: PersistedDkgOutput, participants: NonZeroU32) -> Self {
+        let namespace = union(NAMESPACE, b"_CONSENSUS");
+        let scheme = Scheme::certificate_verifier(&namespace, *state.output.public().public());
+        Self::from_scheme(
+            participants,
+            state.epoch,
+            scheme,
+            Some(state.output),
+            state.carried_forward,
+        )
     }
 
     fn from_scheme(
@@ -201,6 +249,7 @@ impl Indexer {
         initial_epoch: Epoch,
         scheme: Scheme,
         output: Option<DkgOutput>,
+        carried_forward: bool,
     ) -> Self {
         let (consensus_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
         let (summary_tx, _) = broadcast::channel(CONSENSUS_BROADCAST_CAPACITY);
@@ -208,7 +257,12 @@ impl Indexer {
             participants,
             dkg_output_state_dir: None,
             persist_lock: Arc::new(Mutex::new(())),
-            store: Arc::new(RwLock::new(Store::new(initial_epoch, scheme, output))),
+            store: Arc::new(RwLock::new(Store::new(
+                initial_epoch,
+                scheme,
+                output,
+                carried_forward,
+            ))),
             consensus_tx,
             summary_tx,
             ws_slots: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -230,19 +284,24 @@ impl Indexer {
     }
 
     pub fn submit_dkg_output(&self, epoch: Epoch, output: DkgOutput) -> Result<(), &'static str> {
-        let installed = {
+        let installed_carried_forward = {
             let mut store = self.store.write().unwrap();
             let observed = store.max_observed_epoch;
             store
                 .verifier
                 .install_output(epoch, output.clone(), observed)?
         };
-        if installed {
+        if let Some(carried_forward) = installed_carried_forward {
             if let Some(path) = &self.dkg_output_state_dir {
                 let _guard = self.persist_lock.lock().unwrap();
-                let is_latest = self.store.read().unwrap().verifier.latest_epoch == epoch;
-                if is_latest {
-                    if let Err(error) = persist_dkg_output(path, epoch, &output) {
+                let is_current = {
+                    let store = self.store.read().unwrap();
+                    store.verifier.latest_epoch == epoch
+                        && store.verifier.carried_forward == carried_forward
+                        && store.verifier.output.as_ref() == Some(&output)
+                };
+                if is_current {
+                    if let Err(error) = persist_dkg_output(path, epoch, carried_forward, &output) {
                         warn!(%epoch, %error, "failed to persist DKG output");
                     }
                 }
@@ -895,26 +954,61 @@ pub fn load_dkg_output(
     path: &FsPath,
     participants: NonZeroU32,
 ) -> Result<Option<(Epoch, DkgOutput)>, Box<dyn std::error::Error>> {
+    Ok(load_dkg_output_state(path, participants)?.map(|state| (state.epoch, state.output)))
+}
+
+pub fn load_dkg_output_state(
+    path: &FsPath,
+    participants: NonZeroU32,
+) -> Result<Option<PersistedDkgOutput>, Box<dyn std::error::Error>> {
     let path = path.join(DKG_OUTPUT_STATE_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if bytes.len() < u64::SIZE {
-        return Err("invalid DKG output state".into());
-    }
+    let (epoch_bytes, carried_forward, output_bytes) = if bytes.starts_with(&DKG_OUTPUT_STATE_MAGIC)
+    {
+        let header_len = DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE + 1;
+        if bytes.len() < header_len {
+            return Err("invalid DKG output state".into());
+        }
+        let carried_forward = match bytes[DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE] {
+            0 => false,
+            1 => true,
+            _ => return Err("invalid DKG output state".into()),
+        };
+        (
+            &bytes[DKG_OUTPUT_STATE_MAGIC.len()..DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE],
+            carried_forward,
+            &bytes[header_len..],
+        )
+    } else {
+        if bytes.len() < u64::SIZE {
+            return Err("invalid DKG output state".into());
+        }
+        (&bytes[..u64::SIZE], false, &bytes[u64::SIZE..])
+    };
     let mut epoch = [0u8; u64::SIZE];
-    epoch.copy_from_slice(&bytes[..u64::SIZE]);
+    epoch.copy_from_slice(epoch_bytes);
     let output = DkgOutput::decode_cfg(
-        commonware_codec::Copying(&bytes[u64::SIZE..]),
+        commonware_codec::Copying(output_bytes),
         &(participants, MAX_SUPPORTED_MODE),
     )
     .map_err(|_| "invalid DKG output state")?;
-    Ok(Some((Epoch::new(u64::from_be_bytes(epoch)), output)))
+    Ok(Some(PersistedDkgOutput {
+        epoch: Epoch::new(u64::from_be_bytes(epoch)),
+        output,
+        carried_forward,
+    }))
 }
 
-fn persist_dkg_output(path: &FsPath, epoch: Epoch, output: &DkgOutput) -> io::Result<()> {
+fn persist_dkg_output(
+    path: &FsPath,
+    epoch: Epoch,
+    carried_forward: bool,
+    output: &DkgOutput,
+) -> io::Result<()> {
     fs::create_dir_all(path)?;
     let file = path.join(DKG_OUTPUT_STATE_FILE);
     let tmp = path.join(format!(
@@ -922,7 +1016,11 @@ fn persist_dkg_output(path: &FsPath, epoch: Epoch, output: &DkgOutput) -> io::Re
         epoch.get(),
         std::process::id()
     ));
-    let mut bytes = epoch.get().to_be_bytes().to_vec();
+    let mut bytes =
+        Vec::with_capacity(DKG_OUTPUT_STATE_MAGIC.len() + u64::SIZE + 1 + output.encode_size());
+    bytes.extend_from_slice(&DKG_OUTPUT_STATE_MAGIC);
+    bytes.extend_from_slice(&epoch.get().to_be_bytes());
+    bytes.push(u8::from(carried_forward));
     bytes.extend_from_slice(output.encode().as_ref());
     fs::write(&tmp, bytes)?;
     fs::rename(tmp, file)
@@ -1246,43 +1344,96 @@ mod tests {
     }
 
     #[test]
-    fn carried_forward_dkg_output_advances_observed_epoch_and_rejects_conflicts() {
+    fn carried_forward_dkg_output_advances_epoch_without_locking_out_reshared_output() {
         let path =
             std::env::temp_dir().join(format!("coins-indexer-dkg-carry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         let output0 = output_with_players(40, 100);
-        let output_conflict = output_with_players(40, 200);
+        let output1 = output_with_players(40, 200);
+        let output_conflict = output_with_players(40, 300);
+        assert_eq!(output0.public().public(), output1.public().public());
         assert_eq!(output0.public().public(), output_conflict.public().public());
-        assert_ne!(output0, output_conflict);
+        assert_ne!(output0, output1);
+        assert_ne!(output1, output_conflict);
 
         let indexer = Indexer::new_from_output(output0.clone(), NZU32!(4))
             .with_dkg_output_state_dir(path.clone());
         indexer.store.write().unwrap().max_observed_epoch = Epoch::new(1);
 
-        // After a failed DKG transition, validators upload the carried-forward
-        // output at the new observed epoch; it must advance `latest_epoch` and persist.
+        // Uploading the prior output at a new observed epoch advances and
+        // persists `latest_epoch`, marked `carried_forward = true`.
         indexer
             .submit_dkg_output(Epoch::new(1), output0.clone())
             .unwrap();
-        assert_eq!(
-            indexer.store.read().unwrap().verifier.latest_epoch,
-            Epoch::new(1)
-        );
-        let (persisted_epoch, persisted_output) = load_dkg_output(&path, NZU32!(4))
+        // Repeated replay at epoch 1 is a no-op and keeps `carried_forward = true`.
+        indexer
+            .submit_dkg_output(Epoch::new(1), output0.clone())
+            .unwrap();
+        let persisted = load_dkg_output_state(&path, NZU32!(4))
             .unwrap()
             .expect("carried-forward epoch-1 checkpoint persisted");
-        assert_eq!(persisted_epoch, Epoch::new(1));
-        assert_eq!(persisted_output, output0);
+        assert_eq!(persisted.epoch, Epoch::new(1));
+        assert_eq!(persisted.output, output0);
+        assert!(persisted.carried_forward);
 
-        // Re-uploading the same carried-forward output at epoch 1 is idempotent,
-        // while a conflicting output for epoch 1 is rejected.
-        indexer
-            .submit_dkg_output(Epoch::new(1), output0.clone())
+        // Even after restart, a distinct reshared output for epoch 1 replaces
+        // the carried-forward checkpoint and clears `carried_forward`.
+        let restarted = Indexer::new_from_persisted(persisted, NZU32!(4))
+            .with_dkg_output_state_dir(path.clone());
+        restarted
+            .submit_dkg_output(Epoch::new(1), output1.clone())
             .unwrap();
+        let persisted_after = load_dkg_output_state(&path, NZU32!(4))
+            .unwrap()
+            .expect("reshared epoch-1 checkpoint persisted");
+        assert_eq!(persisted_after.epoch, Epoch::new(1));
+        assert_eq!(persisted_after.output, output1);
+        assert!(!persisted_after.carried_forward);
+
+        // Once a fresh reshared output is installed for epoch 1, conflicting
+        // outputs (including replaying output0) are rejected.
         assert_eq!(
-            indexer.submit_dkg_output(Epoch::new(1), output_conflict),
+            restarted.submit_dkg_output(Epoch::new(1), output0),
             Err("conflicting DKG output for current epoch")
         );
+        assert_eq!(
+            restarted.submit_dkg_output(Epoch::new(1), output_conflict),
+            Err("conflicting DKG output for current epoch")
+        );
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn load_dkg_output_state_supports_legacy_format_and_rejects_corrupt_headers() {
+        let path =
+            std::env::temp_dir().join(format!("coins-indexer-dkg-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let output0 = output_with_players(41, 100);
+
+        // Legacy v1 format: [epoch_be][output]
+        let mut legacy = 3u64.to_be_bytes().to_vec();
+        legacy.extend_from_slice(output0.encode().as_ref());
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), &legacy).unwrap();
+        let loaded = load_dkg_output_state(&path, NZU32!(4))
+            .unwrap()
+            .expect("legacy state");
+        assert_eq!(loaded.epoch, Epoch::new(3));
+        assert_eq!(loaded.output, output0);
+        assert!(!loaded.carried_forward);
+
+        // Truncated v2 header
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), DKG_OUTPUT_STATE_MAGIC).unwrap();
+        assert!(load_dkg_output_state(&path, NZU32!(4)).is_err());
+
+        // Invalid carried_forward byte in v2 header
+        let mut bad_flag = DKG_OUTPUT_STATE_MAGIC.to_vec();
+        bad_flag.extend_from_slice(&3u64.to_be_bytes());
+        bad_flag.push(2);
+        bad_flag.extend_from_slice(output0.encode().as_ref());
+        fs::write(path.join(DKG_OUTPUT_STATE_FILE), &bad_flag).unwrap();
+        assert!(load_dkg_output_state(&path, NZU32!(4)).is_err());
+
         let _ = fs::remove_dir_all(path);
     }
 

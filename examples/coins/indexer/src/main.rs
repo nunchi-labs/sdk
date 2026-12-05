@@ -3,7 +3,7 @@ use commonware_codec::{Decode, DecodeExt};
 use commonware_consensus::types::Epoch;
 use commonware_formatting::from_hex;
 use nunchi_coins_chain::{Identity, MAX_SUPPORTED_MODE};
-use nunchi_coins_indexer::{load_dkg_output, Api, DkgOutput, Indexer};
+use nunchi_coins_indexer::{load_dkg_output_state, Api, DkgOutput, Indexer};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
 use tracing::info;
 
@@ -55,20 +55,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let persisted_output = match cli.dkg_output_state_dir.as_deref() {
-        Some(path) => load_dkg_output(path, cli.participants)?,
+        Some(path) => load_dkg_output_state(path, cli.participants)?,
         None => None,
     };
     let mut indexer = match persisted_output {
-        Some((epoch, output)) => {
+        Some(persisted) => {
             if let Some(expected) = configured_identity {
-                if *output.public().public() != expected {
+                if *persisted.output.public().public() != expected {
                     return Err(
                         "persisted DKG output identity does not match configured identity/output"
                             .into(),
                     );
                 }
             }
-            Indexer::new_from_output_at(epoch, output, cli.participants)
+            Indexer::new_from_persisted(persisted, cli.participants)
         }
         None => match configured_output {
             Some(output) => {
