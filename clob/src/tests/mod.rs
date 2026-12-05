@@ -3028,6 +3028,38 @@ fn select_bounded_orders_never_admits_gapped_nonce_after_deferring_account() {
 }
 
 #[test]
+fn select_bounded_orders_matches_deferred_later_nonce_against_chosen_counterparty() {
+    let a = PrivateKey::from_seed(70);
+    let b = PrivateKey::from_seed(71);
+    let c = PrivateKey::from_seed(72);
+    let d = PrivateKey::from_seed(73);
+
+    // `a0`, `b0`, `c0` fill the 3-order non-filling prefix for max_orders = 4,
+    // causing `d0` and `d1` to be deferred. `d1` crosses `b0`, and `[b0, d0, d1]`
+    // fits within max_orders = 4 with contiguous nonces.
+    let a0 = place_tx(&a, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let b0 = place_tx(&b, 0, Side::Bid, 100, 2, TimeInForce::GoodTilCancelled);
+    let c0 = place_tx(&c, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let d0 = place_tx(&d, 0, Side::Bid, 10, 2, TimeInForce::GoodTilCancelled);
+    let d1 = place_tx(&d, 1, Side::Ask, 100, 2, TimeInForce::ImmediateOrCancel);
+
+    let markets = test_markets();
+    let mut sequences = BTreeMap::new();
+    sequences.insert(market(), 0);
+    let mut counter =
+        crate::actor::ProposalFillCount::new(&[], &markets, sequences, context(1)).unwrap();
+
+    let selected = crate::actor::select_bounded_orders(
+        &[a0, b0.clone(), c0, d0.clone(), d1.clone()],
+        |batch| counter.fill_count(batch),
+        4,
+        4,
+    );
+    assert_eq!(selected, vec![b0, d0, d1]);
+    assert_eq!(counter.fill_count(&selected).unwrap(), 1);
+}
+
+#[test]
 fn apply_match_batch_rejects_tampered_fill_timestamp_or_height() {
     deterministic::Runner::default().start(|_| async move {
         let mut ledger = ClobLedger::new(MemoryStore::default());

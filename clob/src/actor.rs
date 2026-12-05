@@ -5,7 +5,7 @@ use crate::{
     engine::{validate_order, MatchCursor},
     transaction::{read_bounded_order, MAX_SIGNED_ORDER_ENCODE_SIZE},
     ClobActorSnapshot, ClobError, ClobOperation, MatchBatch, MatchEngine, Market, MarketId, Order,
-    OrderId, Transaction, MAX_MATCH_BATCH_FILLS, MAX_MATCH_BATCH_ORDERS,
+    OrderId, Side, Transaction, MAX_MATCH_BATCH_FILLS, MAX_MATCH_BATCH_ORDERS,
 };
 use bytes::Buf;
 use commonware_codec::Encode;
@@ -982,6 +982,20 @@ pub(crate) fn select_bounded_orders(
                 return chosen;
             }
         }
+        // Before discarding the non-filling prefix, check whether a deferred
+        // account's later nonce crosses an order sitting in `chosen` within
+        // `max_orders` (preserving contiguous nonces for both accounts).
+        if !chosen.is_empty() && !deferred.is_empty() {
+            if let Some(matched) = find_chosen_deferred_match(
+                &chosen,
+                &deferred,
+                &mut fill_count,
+                max_orders,
+                max_fills,
+            ) {
+                return matched;
+            }
+        }
         // If non-filling orders filled the batch budget without matching, retry
         // on the deferred tail so later crossing pairs are not starved.
         if chosen.is_empty() || deferred.len() >= remaining.len() {
@@ -990,4 +1004,113 @@ pub(crate) fn select_bounded_orders(
         remaining = deferred;
     }
     Vec::new()
+}
+
+const MAX_CROSS_PREFIX_TRIALS: usize = 64;
+
+fn find_chosen_deferred_match(
+    chosen: &[Transaction],
+    deferred: &[Transaction],
+    fill_count: &mut impl FnMut(&[Transaction]) -> Result<usize, ClobError>,
+    max_orders: usize,
+    max_fills: usize,
+) -> Option<Vec<Transaction>> {
+    let mut chosen_by_account: BTreeMap<Address, Vec<Transaction>> = BTreeMap::new();
+    let mut chosen_prices: BTreeMap<(MarketId, Side), BTreeMap<Address, u128>> = BTreeMap::new();
+    for tx in chosen {
+        chosen_by_account
+            .entry(tx.account_id.clone())
+            .or_default()
+            .push(tx.clone());
+        if let ClobOperation::PlaceOrder {
+            market,
+            side,
+            price,
+            ..
+        } = tx.payload.operation
+        {
+            chosen_prices
+                .entry((market, side))
+                .or_default()
+                .entry(tx.account_id.clone())
+                .and_modify(|best| match side {
+                    Side::Bid => *best = (*best).max(price),
+                    Side::Ask => *best = (*best).min(price),
+                })
+                .or_insert(price);
+        }
+    }
+    if chosen_prices.is_empty() {
+        return None;
+    }
+
+    let mut deferred_by_account: BTreeMap<Address, Vec<Transaction>> = BTreeMap::new();
+    let mut deferred_stopped: BTreeSet<Address> = BTreeSet::new();
+    for tx in deferred {
+        if deferred_stopped.contains(&tx.account_id) {
+            continue;
+        }
+        let chain = deferred_by_account
+            .entry(tx.account_id.clone())
+            .or_default();
+        if let Some(prev) = chain.last() {
+            if prev.payload.nonce.checked_add(1) != Some(tx.payload.nonce) {
+                deferred_stopped.insert(tx.account_id.clone());
+                continue;
+            }
+        }
+        if chain.len() + 1 >= max_orders {
+            deferred_stopped.insert(tx.account_id.clone());
+            continue;
+        }
+        chain.push(tx.clone());
+    }
+
+    let mut trials = 0usize;
+    for d_chain in deferred_by_account.values() {
+        for (j, d_tx) in d_chain.iter().enumerate() {
+            let ClobOperation::PlaceOrder {
+                market,
+                side,
+                price,
+                ..
+            } = d_tx.payload.operation
+            else {
+                continue;
+            };
+            let Some(counterparties) = chosen_prices.get(&(market, side.opposite())) else {
+                continue;
+            };
+            let d_prefix = &d_chain[..=j];
+            for (acct_c, &maker_price) in counterparties {
+                if !side.crosses(price, maker_price) {
+                    continue;
+                }
+                let Some(c_chain) = chosen_by_account.get(acct_c) else {
+                    continue;
+                };
+                if c_chain.len() + d_prefix.len() > max_orders {
+                    continue;
+                }
+                for (first, second) in [
+                    (c_chain.as_slice(), d_prefix),
+                    (d_prefix, c_chain.as_slice()),
+                ] {
+                    if trials >= MAX_CROSS_PREFIX_TRIALS {
+                        return None;
+                    }
+                    trials += 1;
+                    let mut trial = Vec::with_capacity(first.len() + second.len());
+                    trial.extend_from_slice(first);
+                    trial.extend_from_slice(second);
+                    if let Ok(fills) = fill_count(&trial) {
+                        if fills > 0 && fills <= max_fills {
+                            return Some(trial);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
