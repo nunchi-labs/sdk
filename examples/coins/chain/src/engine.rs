@@ -35,7 +35,7 @@ use commonware_cryptography::{
 };
 use commonware_glue::stateful::{
     Application as StatefulApplication,
-    db::{DatabaseSet as _, ManagedDb as _},
+    db::DatabaseSet as _,
     probe::{Config as ProbeConfig, Probe},
     Config as StatefulConfig, Mailbox as StatefulMailbox, Stateful as StatefulActor, SyncPlan,
 };
@@ -55,7 +55,7 @@ use nunchi_chain::state_sync::{
     Mailbox as StateSyncMailbox,
 };
 use nunchi_clob::{ClobActor, ClobConfig, ClobExtension, ClobLedger};
-use nunchi_common::{QmdbBackend, QmdbReader, QmdbState};
+use nunchi_common::{QmdbReader, QmdbState};
 use nunchi_dkg::{self as dkg, orchestrator, PeerConfig, UpdateCallBack, MAX_SUPPORTED_MODE};
 use nunchi_mempool::{Mempool, PoolConfig};
 use rand::{CryptoRng, Rng};
@@ -173,7 +173,6 @@ type ShardMailbox = shards::Mailbox<
     Block,
     commonware_coding::ReedSolomon<commonware_cryptography::Sha256>,
     commonware_cryptography::Sha256,
-    PublicKey,
 >;
 
 /// The engine that drives the coins-chain [Application].
@@ -394,19 +393,7 @@ where
 
         // Derive the empty-state target from QMDB so the genesis commitment stays coupled to the
         // storage implementation instead of a hardcoded digest.
-        let empty_state = {
-            let empty = QmdbBackend::init(
-                context.child("empty_genesis_state"),
-                QmdbState::<E>::config_with_page_cache(
-                    &format!("{}-empty-genesis-coins", config.partition_prefix),
-                    page_cache.clone(),
-                ),
-                None,
-            )
-            .await
-            .expect("failed to initialize empty state database for genesis commitment");
-            state_commitment(empty.sync_target())
-        };
+        let empty_state = state_commitment(QmdbState::<E>::empty_sync_target());
         let dkg_fingerprint = commonware_formatting::hex(
             &dkg_state
                 .config()
@@ -1049,10 +1036,10 @@ fn block_state_target(
     commonware_storage::mmr::Family,
     Digest,
 > {
-    commonware_storage::qmdb::sync::Target::new(
-        block.header.state_root,
-        block.header.state_range.clone(),
-    )
+    commonware_storage::qmdb::sync::Target {
+        root: block.header.state_root,
+        range: block.header.state_range.clone(),
+    }
 }
 
 const MARSHAL_PROCESSED_KEY: U64 = U64::new(0xFF);

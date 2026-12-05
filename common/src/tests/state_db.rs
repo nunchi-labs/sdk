@@ -191,12 +191,25 @@ fn max_operation_bytes_matches_commit_floor_layout() {
 
     let value = vec![7u8; 32];
     let floor = Location::<Family>::new(u64::MAX);
-    let commit = QmdbOperation::CommitFloor(Some(value.clone()), floor);
+    let commit = QmdbOperation::Commit(Some(value.clone()), floor);
     assert_eq!(
         commit.encode_size(),
         1 + (1 + value.encode_size()) + floor.encode_size()
     );
     assert!(max_qmdb_operation_bytes() > MAX_STATE_VALUE_SIZE);
+}
+
+#[test]
+fn empty_sync_target_matches_fresh_database() {
+    deterministic::Runner::default().start(|context| async move {
+        let state = QmdbState::init(context, "empty-sync-target-test")
+            .await
+            .expect("init state");
+        assert_eq!(
+            QmdbState::<deterministic::Context>::empty_sync_target(),
+            state.sync_target()
+        );
+    });
 }
 
 #[test]

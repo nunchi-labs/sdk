@@ -41,7 +41,7 @@ where
     Ext: BlockExtension + Clone + Send + Sync,
 {
     let committee = participants.get();
-    max_message_size(&[
+    max_message_size([
         orchestrator::max_payload_size::<Scheme, BlockCommitment<Tx, Ext>>(committee),
         marshal::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee, block_codec_config),
         probe::max_payload_size::<EngineVariant<Tx, Ext>, Scheme>(committee),
