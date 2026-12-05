@@ -206,3 +206,37 @@ fn multisig_authorization_rejects_rebound_weaker_policy() {
         Err(nunchi_crypto::SignatureError::IncompatibleKey)
     );
 }
+
+#[test]
+fn multisig_authorization_rejects_excess_signatures() {
+    let alice = PrivateKey::ed25519_from_seed(1);
+    let bob = PrivateKey::secp256r1_from_seed(2);
+    let carol = PrivateKey::ed25519_from_seed(3);
+    let policy = MultisigPolicy::new(
+        2,
+        vec![alice.public_key(), bob.public_key(), carol.public_key()],
+    )
+    .unwrap();
+    let account_id = Address::multisig(&policy);
+
+    let exact = Transaction::sign_multisig(
+        account_id.clone(),
+        policy.clone(),
+        &[&alice, &bob],
+        0,
+        TestOperation(42),
+    );
+    assert_eq!(exact.verify(), Ok(()));
+
+    let excess = Transaction::sign_multisig(
+        account_id,
+        policy,
+        &[&alice, &bob, &carol],
+        0,
+        TestOperation(42),
+    );
+    assert_eq!(
+        excess.verify(),
+        Err(nunchi_crypto::SignatureError::InvalidSignature)
+    );
+}

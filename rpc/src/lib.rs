@@ -106,13 +106,36 @@ pub fn encode_hex<T: Encode>(value: &T) -> String {
     hex(value.encode().as_ref())
 }
 
-/// Decode a Commonware-codec value from lowercase or `0x`-prefixed hex.
+/// Decode a Commonware-codec value from strict hex (optional `0x` prefix, no whitespace).
 pub fn decode_hex<T>(value: &str, type_name: &'static str) -> RpcResult<T>
 where
     T: Read<Cfg = ()>,
 {
-    let bytes = from_hex(value).ok_or_else(|| invalid_params(format!("{type_name} is not hex")))?;
+    let digits = value.strip_prefix("0x").unwrap_or(value);
+    if !digits.len().is_multiple_of(2) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_params(format!("{type_name} is not hex")));
+    }
+    let bytes = from_hex(digits).ok_or_else(|| invalid_params(format!("{type_name} is not hex")))?;
     T::decode(bytes).map_err(|err| invalid_params(format!("invalid {type_name}: {err}")))
+}
+
+/// Decode a Commonware-codec value from strict hex, rejecting inputs larger than `max_bytes`
+/// before allocating a decoded byte buffer.
+pub fn decode_hex_bounded<T>(
+    value: &str,
+    max_bytes: usize,
+    type_name: &'static str,
+) -> RpcResult<T>
+where
+    T: Read<Cfg = ()>,
+{
+    let digits = value.strip_prefix("0x").unwrap_or(value);
+    if digits.len() > max_bytes.saturating_mul(2) {
+        return Err(invalid_params(format!(
+            "{type_name} exceeds maximum length of {max_bytes} bytes"
+        )));
+    }
+    decode_hex(value, type_name)
 }
 
 /// Convert invalid user input into a JSON-RPC invalid-params error.
@@ -189,6 +212,18 @@ mod tests {
         let params = Params::new(Some("[1, 2, 3]"));
         let values: Vec<u64> = super::params(&params).unwrap();
         assert_eq!(values, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn decode_hex_rejects_whitespace_and_respects_bound() {
+        assert_eq!(super::decode_hex::<u16>("0x002a", "u16").unwrap(), 42);
+        assert!(super::decode_hex::<u16>("0x 00\n2a", "u16").is_err());
+        assert!(super::decode_hex::<u16>("0X002a", "u16").is_err());
+        assert_eq!(
+            super::decode_hex_bounded::<u16>("0x002a", 2, "u16").unwrap(),
+            42
+        );
+        assert!(super::decode_hex_bounded::<u16>("0x002a", 1, "u16").is_err());
     }
 }
 });
