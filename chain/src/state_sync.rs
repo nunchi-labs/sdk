@@ -739,7 +739,7 @@ mod tests {
     fn response(value: Vec<u8>) -> SyncResponse {
         Response::Operations {
             proof: empty_proof(),
-            operations: vec![QmdbOperation::CommitFloor(Some(value), Location::new(0))],
+            operations: vec![QmdbOperation::Commit(Some(value), Location::new(0))],
         }
     }
 
@@ -758,7 +758,7 @@ mod tests {
                 inactive_peaks: 0,
                 digests: vec![Digest::from([7; 32])],
             },
-            op: QmdbOperation::CommitFloor(None, Location::new(0)),
+            op: QmdbOperation::Commit(None, Location::new(0)),
             pinned_nodes: vec![Digest::from([9; 32])],
         }
         .encode()
@@ -788,7 +788,7 @@ mod tests {
                 inactive_peaks: 0,
                 digests: vec![Digest::from([7; 32])],
             },
-            op: QmdbOperation::CommitFloor(None, Location::new(0)),
+            op: QmdbOperation::Commit(None, Location::new(0)),
             pinned_nodes: vec![Digest::from([9; 32])],
         };
         assert!(response_matches_request(
@@ -832,7 +832,7 @@ mod tests {
                 inactive_peaks: 0,
                 digests: vec![Digest::from([7; 32])],
             },
-            op: QmdbOperation::CommitFloor(None, Location::new(0)),
+            op: QmdbOperation::Commit(None, Location::new(0)),
             pinned_nodes: vec![Digest::from([9; 32])],
         };
         let encoded = response.encode();

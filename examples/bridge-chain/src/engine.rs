@@ -32,7 +32,6 @@ use commonware_cryptography::{
     Committable, Digestible, Digested, Hasher, Sha256, Signer,
 };
 use commonware_glue::stateful::{
-    db::ManagedDb as _,
     probe::{Config as ProbeConfig, Probe},
     Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig, Stateful as StatefulActor,
     SyncPlan,
@@ -52,7 +51,7 @@ use nunchi_chain::engine::*;
 use nunchi_chain::state_sync::{
     Actor as StateSyncActor, Config as StateSyncConfig, FloorProvider, Mailbox as StateSyncMailbox,
 };
-use nunchi_common::{QmdbBackend, QmdbState};
+use nunchi_common::QmdbState;
 use nunchi_dkg::{self as dkg, orchestrator, PeerConfig, UpdateCallBack, MAX_SUPPORTED_MODE};
 use nunchi_mempool::{Mempool, PoolConfig};
 use rand::{CryptoRng, Rng};
@@ -163,7 +162,7 @@ type ShardsEngine<E, B, P, S> = shards::Engine<
     PublicKey,
     S,
 >;
-type ShardMailbox = shards::Mailbox<Block, ReedSolomon<Sha256>, Sha256, PublicKey>;
+type ShardMailbox = shards::Mailbox<Block, ReedSolomon<Sha256>, Sha256>;
 
 /// The engine that drives a bridge-chain validator.
 #[allow(clippy::type_complexity)]
@@ -393,22 +392,10 @@ where
         let state_partition = format!("{}-bridge", config.partition_prefix);
         let db_config =
             QmdbState::<E>::config_with_page_cache(&state_partition, page_cache.clone());
-        let empty_state = {
-            let empty = QmdbBackend::init(
-                context.child("empty_genesis_state"),
-                QmdbState::<E>::config_with_page_cache(
-                    &format!("{}-empty-genesis-bridge", config.partition_prefix),
-                    page_cache.clone(),
-                ),
-                None,
-            )
-            .await
-            .expect("failed to initialize empty state database for genesis commitment");
-            let target = empty.sync_target();
-            nunchi_chain::StateCommitment {
-                root: target.root,
-                range: target.range,
-            }
+        let target = QmdbState::<E>::empty_sync_target();
+        let empty_state = nunchi_chain::StateCommitment {
+            root: target.root,
+            range: target.range,
         };
         let applied_height = Arc::new(AsyncMutex::new(Height::zero()));
         let bridge = BridgeExtension::new(config.bridge.clone());

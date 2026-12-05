@@ -9,7 +9,7 @@ use commonware_glue::stateful::{
     db::{DatabaseSet, Merkleized as _},
     Application as StatefulApplication, Finality, Input, Proposed,
 };
-use commonware_parallel::{Rayon, Strategy as _};
+use commonware_parallel::{rayon::ThreadPoolBuilder, Rayon, Strategy as _};
 use commonware_runtime::{
     telemetry::metrics::{histogram::Buckets, Histogram, HistogramExt as _, MetricsExt as _},
     Clock, Metrics, Spawner, Storage,
@@ -215,8 +215,10 @@ where
     fn strategy(&mut self) -> Rayon {
         if self.strategy.is_none() {
             let concurrency = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-            self.strategy =
-                Some(Rayon::new(concurrency).expect("failed to create application thread pool"));
+            self.strategy = Some(
+                Rayon::new(ThreadPoolBuilder::new(concurrency))
+                    .expect("failed to create application thread pool"),
+            );
         }
         self.strategy
             .clone()
@@ -859,7 +861,10 @@ where
     type Input = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
-        Target::new(block.header.state_root, block.header.state_range.clone())
+        Target {
+            root: block.header.state_root,
+            range: block.header.state_range.clone(),
+        }
     }
 
     async fn genesis(&mut self) -> Self::Block {

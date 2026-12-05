@@ -340,7 +340,7 @@ where
         )
         .await?;
 
-        let msgs = SVJournal::init(
+        let mut msgs = SVJournal::init(
             context.child("msgs"),
             SVConfig {
                 partition: format!("{partition_prefix}_msgs"),
@@ -348,7 +348,9 @@ where
                 codec_config: RangeCfg::from(..),
                 page_cache,
                 write_buffer: WRITE_BUFFER,
+                replay_buffer: READ_BUFFER,
             },
+            ReadOptions::default(),
         )
         .await?;
 
@@ -372,12 +374,10 @@ where
             None
         };
 
-        // Replay msgs to populate epoch caches
+        // Replay msgs to populate epoch caches. `init` returns a recovery that
+        // yields every stored section from its first item.
         let mut epochs = BTreeMap::<EpochNum, EpochCache<V, P>>::new();
-        let mut replay = msgs
-            .replay(0, 0, READ_BUFFER, ReadOptions::default())
-            .await?;
-        while let Some(result) = replay.next().await {
+        while let Some(result) = msgs.next().await {
             let (section, _, _, record) = result?;
             let epoch = EpochNum::new(section);
             let event = Self::open_event_record(
@@ -402,7 +402,7 @@ where
                 }
             }
         }
-        let msgs = replay.finish()?;
+        let msgs = msgs.finish()?;
 
         Ok(Self {
             context,
