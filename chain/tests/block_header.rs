@@ -385,6 +385,27 @@ fn finalized_verify_requires_valid_scheme() {
 }
 
 #[test]
+fn notarized_and_finalized_verify_reject_mismatched_or_mutated_block() {
+    let block_a = coding_block(vec![7]);
+    let block_b = coding_block(vec![9]);
+    let schemes_set = schemes();
+
+    let mismatched_notarized = Notarized::new(notarization_for(&block_a), block_b.clone());
+    assert!(!mismatched_notarized.verify(&schemes_set[0], &Sequential));
+
+    let mismatched_finalized = Finalized::new(finalization_for(&block_a), block_b);
+    assert!(!mismatched_finalized.verify(&schemes_set[0], &Sequential));
+
+    let mut mutated_notarized = Notarized::new(notarization_for(&block_a), block_a.clone());
+    mutated_notarized.block.header.timestamp += 1;
+    assert!(!mutated_notarized.verify(&schemes_set[0], &Sequential));
+
+    let mut mutated_finalized = Finalized::new(finalization_for(&block_a), block_a);
+    mutated_finalized.block.transactions.push(11);
+    assert!(!mutated_finalized.verify(&schemes_set[0], &Sequential));
+}
+
+#[test]
 fn state_range_must_be_nonempty() {
     let valid_state = StateCommitment {
         root: sha256::Digest::EMPTY,

@@ -908,3 +908,73 @@ fn with_dkg_and_events_uses_dummy_genesis_parent() {
         assert_eq!(genesis.header.context.parent.1, dummy_genesis_parent());
     });
 }
+
+#[test]
+fn rejects_far_future_timestamp_without_sleeping() {
+    deterministic::Runner::default().start(|context| async move {
+        let (mut app, databases, parent) =
+            application_with_interval(context.child("app"), NZU64!(500)).await;
+        let before = context.current();
+        let far_future = before.epoch_millis() + 120_000;
+        let block = block_at(&parent, far_future, Vec::new(), state_of(&parent));
+        assert!(
+            !verify(
+                &mut app,
+                &databases,
+                context.child("verify"),
+                block,
+                parent,
+            )
+            .await
+        );
+        assert_eq!(context.current(), before);
+    });
+}
+
+#[test]
+fn cloned_application_shares_strategy_and_metrics() {
+    deterministic::Runner::default().start(|context| async move {
+        let (app, databases, parent) = application(context.child("app")).await;
+        let mut clone_a = app.clone();
+        let clone_b = app.clone();
+        assert!(!clone_b.has_initialized_strategy_and_metrics());
+
+        let state = merkleized_state(&databases, &[]).await.0;
+        let candidate = block(&parent, Vec::new(), state);
+        assert!(
+            verify(
+                &mut clone_a,
+                &databases,
+                context.child("verify"),
+                candidate,
+                parent,
+            )
+            .await
+        );
+        assert!(clone_b.has_initialized_strategy_and_metrics());
+    });
+}
+
+#[test]
+fn finalized_handles_u64_max_transaction_nonce_without_overflow() {
+    deterministic::Runner::default().start(|context| async move {
+        let (mut app, databases, parent) = application(context.child("app")).await;
+        let tx = TestTx {
+            account: 1,
+            nonce: u64::MAX,
+            id: 42,
+            value: 7,
+        };
+        let state = committed_state(&databases, std::slice::from_ref(&tx)).await;
+        let finalized_block = block(&parent, vec![tx], state);
+        let readers = databases.readers();
+        <Application<TestRuntime> as StatefulApplication<deterministic::Context>>::finalized(
+            &mut app,
+            (context.child("finalized"), finalized_block.header.context.clone()),
+            &finalized_block,
+            (),
+            readers,
+        )
+        .await;
+    });
+}

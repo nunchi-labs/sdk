@@ -185,7 +185,7 @@ struct LimiterState {
     available: usize,
     in_flight: usize,
     waiting: usize,
-    waiters: VecDeque<futures_oneshot::Sender<()>>,
+    waiters: VecDeque<futures_oneshot::Sender<Permit>>,
 }
 
 struct Permit {
@@ -253,17 +253,13 @@ impl Limiter {
                 receiver
             };
 
-            if receiver.await.is_ok() {
-                metrics.spawn_total.inc();
-                return Permit {
-                    limiter: self.clone(),
-                    metrics: metrics.clone(),
-                };
+            if let Ok(permit) = receiver.await {
+                return permit;
             }
         }
     }
 
-    fn release(&self, metrics: &VerifyLimiterMetrics) {
+    fn release(self: &Arc<Self>, metrics: &VerifyLimiterMetrics) {
         let mut state = self.state.lock().expect("verify limiter mutex poisoned");
         state.in_flight = state.in_flight.saturating_sub(1);
         metrics.in_flight.try_set(state.in_flight).ok();
@@ -272,10 +268,20 @@ impl Limiter {
         while let Some(sender) = state.waiters.pop_front() {
             state.waiting = state.waiting.saturating_sub(1);
             metrics.waiting.try_set(state.waiting).ok();
-            if sender.send(()).is_ok() {
-                state.in_flight += 1;
-                metrics.in_flight.try_set(state.in_flight).ok();
-                return;
+            let permit = Permit {
+                limiter: self.clone(),
+                metrics: metrics.clone(),
+            };
+            match sender.send(permit) {
+                Ok(()) => {
+                    state.in_flight += 1;
+                    metrics.in_flight.try_set(state.in_flight).ok();
+                    metrics.spawn_total.inc();
+                    return;
+                }
+                Err(permit) => {
+                    std::mem::forget(permit);
+                }
             }
         }
 
@@ -477,6 +483,45 @@ mod tests {
 
         drop(first);
         assert!(matches!(second.as_mut().poll(&mut context), Poll::Ready(_)));
+    }
+
+    #[test]
+    fn verify_limiter_restores_permit_when_notified_waiter_is_dropped_before_poll() {
+        let limiter = Arc::new(Limiter {
+            state: Mutex::new(LimiterState {
+                available: 1,
+                in_flight: 0,
+                waiting: 0,
+                waiters: VecDeque::new(),
+            }),
+        });
+        let metrics = metrics();
+
+        let first = futures::executor::block_on(limiter.acquire(&metrics));
+        {
+            let second = limiter.acquire(&metrics);
+            pin_mut!(second);
+
+            let waker = noop_waker();
+            let mut context = Context::from_waker(&waker);
+            assert!(matches!(second.as_mut().poll(&mut context), Poll::Pending));
+
+            // Transfer permit into `second`'s oneshot, then drop `second` without polling it again.
+            drop(first);
+        }
+
+        {
+            let state = limiter.state.lock().expect("verify limiter mutex poisoned");
+            assert_eq!(state.available, 1);
+            assert_eq!(state.in_flight, 0);
+            assert_eq!(state.waiting, 0);
+        }
+
+        let third = limiter.acquire(&metrics);
+        pin_mut!(third);
+        let waker = noop_waker();
+        let mut context = Context::from_waker(&waker);
+        assert!(matches!(third.as_mut().poll(&mut context), Poll::Ready(_)));
     }
 
     #[test]
