@@ -52,10 +52,13 @@ impl Address {
     /// Decode a Nunchi Bech32 address.
     ///
     /// Accepts only canonical BIP-173 Bech32 checksums with zero trailing padding bits.
+    /// An all-uppercase string is the same address as its lowercase form. Mixed case is rejected.
     pub fn from_bech32(value: &str) -> Result<Self, Bech32Error> {
         let checked = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(value)
             .map_err(Bech32Error::Decode)?;
-        if checked.hrp().as_str() != ADDRESS_HRP {
+        // `CheckedHrpstring` keeps the caller's HRP casing and rejects mixed-case strings.
+        // BIP-173 treats an all-uppercase address as equivalent to lowercase.
+        if !checked.hrp().as_str().eq_ignore_ascii_case(ADDRESS_HRP) {
             return Err(Bech32Error::WrongHrp {
                 expected: ADDRESS_HRP,
                 actual: checked.hrp().to_string(),

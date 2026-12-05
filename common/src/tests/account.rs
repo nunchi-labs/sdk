@@ -84,6 +84,26 @@ fn display_and_fromstr_use_bech32_address_encoding() {
 }
 
 #[test]
+fn bech32_address_accepts_uppercase_and_rejects_mixed_case() {
+    let signer = PrivateKey::ed25519_from_seed(1).public_key();
+    let address = Address::external(&signer);
+    let encoded = address.to_bech32();
+
+    assert_eq!(
+        Address::from_bech32(&encoded.to_ascii_uppercase()).unwrap(),
+        address
+    );
+
+    let mut mixed = encoded.into_bytes();
+    mixed[0] = mixed[0].to_ascii_uppercase();
+    let mixed = String::from_utf8(mixed).unwrap();
+    assert!(matches!(
+        Address::from_bech32(&mixed),
+        Err(Bech32Error::Decode(_))
+    ));
+}
+
+#[test]
 fn bech32_address_rejects_wrong_hrp() {
     let signer = PrivateKey::ed25519_from_seed(1).public_key();
     let address = Address::external(&signer);

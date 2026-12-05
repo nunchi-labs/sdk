@@ -257,6 +257,9 @@ fn state_commit_cancellation_during_staging_preserves_db_and_overlay() {
             let _ = Pin::as_mut(&mut commit_fut).poll(&mut cx);
         }
 
+        // Sync observers must not panic while a cancelled commit still owns the handle.
+        let _ = state.operation_bounds();
+        let _ = state.sync_target();
         assert_eq!(
             state.get(&key).await.expect("get after cancel").as_deref(),
             Some(b"pending".as_slice())
@@ -268,6 +271,69 @@ fn state_commit_cancellation_during_staging_preserves_db_and_overlay() {
         assert_eq!(
             state.get(&key).await.expect("get after commit").as_deref(),
             Some(b"pending".as_slice())
+        );
+    });
+}
+
+#[test]
+fn state_commit_cancellation_during_flush_keeps_the_database() {
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::task::Poll;
+
+    deterministic::Runner::default().start(|context| async move {
+        let mut state = QmdbState::init(context, "state-cancel-flush-test")
+            .await
+            .expect("init state");
+        let key = Namespace::new(b"test-ns").key(0u8, b"flush-key");
+        state.set(key, b"pending".to_vec());
+        let bounds_before = state.operation_bounds();
+        let flush_installed = state.flush_installed_flag();
+
+        // Drive commit until `apply_batch`/`commit` own the database, then drop that future.
+        // The consuming future stays on the state, so the handle is not dropped with the caller.
+        {
+            let mut commit_fut = Box::pin(state.commit());
+            poll_fn(|cx| match Pin::as_mut(&mut commit_fut).poll(cx) {
+                Poll::Ready(result) => {
+                    result.expect("commit finished before the consuming flush was cancellable");
+                    Poll::Ready(())
+                }
+                Poll::Pending => {
+                    if flush_installed.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+        }
+
+        assert!(flush_installed.load(Ordering::Acquire));
+        assert_eq!(state.operation_bounds(), bounds_before);
+        let _ = state.sync_target();
+        assert_eq!(
+            state.get(&key).await.expect("staged read").as_deref(),
+            Some(b"pending".as_slice())
+        );
+        // A read that misses the parked batch finishes that flush and must not panic.
+        let other = Namespace::new(b"test-ns").key(0u8, b"other");
+        assert_eq!(state.get(&other).await.expect("unstaged read"), None);
+        assert!(!flush_installed.load(Ordering::Acquire));
+        assert_ne!(state.operation_bounds(), bounds_before);
+        assert_eq!(
+            state.get(&key).await.expect("committed read").as_deref(),
+            Some(b"pending".as_slice())
+        );
+
+        let next = Namespace::new(b"test-ns").key(0u8, b"after-cancel");
+        state.set(next, b"next".to_vec());
+        state.commit().await.expect("commit after resumed flush");
+        assert_eq!(
+            state.get(&next).await.expect("later read").as_deref(),
+            Some(b"next".as_slice())
         );
     });
 }
