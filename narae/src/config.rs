@@ -133,5 +133,26 @@ mod tests {
             nested.nodes[0].args,
             vec!["--config", "/tmp/work/testnet/nodes/validator-0.toml"]
         );
+
+        let no_dir = Config::from_manifest(sample_manifest("testnet/validator-0.toml"), None);
+        assert_eq!(
+            no_dir.nodes[0].args,
+            vec!["--config", "testnet/validator-0.toml"]
+        );
+
+        let empty_dir = Config::from_manifest(
+            sample_manifest("validator-0.toml"),
+            Some(Path::new("")),
+        );
+        assert_eq!(empty_dir.nodes[0].args, vec!["--config", "validator-0.toml"]);
+
+        let bare = Config::from_manifest(
+            sample_manifest("validator-0.toml"),
+            Some(Path::new("testnet")),
+        );
+        assert_eq!(
+            bare.nodes[0].args,
+            vec!["--config", "testnet/validator-0.toml"]
+        );
     }
 }

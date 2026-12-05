@@ -147,30 +147,16 @@ impl Drop for App {
     }
 }
 
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+struct RestoreGuard<F: FnMut() -> io::Result<()>> {
+    restore: F,
     restored: bool,
 }
 
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
-            let _ = disable_raw_mode();
-            return Err(error);
-        }
-        let backend = CrosstermBackend::new(stdout);
-        match Terminal::new(backend) {
-            Ok(terminal) => Ok(Self {
-                terminal,
-                restored: false,
-            }),
-            Err(error) => {
-                let _ = disable_raw_mode();
-                let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-                Err(error)
-            }
+impl<F: FnMut() -> io::Result<()>> RestoreGuard<F> {
+    fn new(restore: F) -> Self {
+        Self {
+            restore,
+            restored: false,
         }
     }
 
@@ -179,28 +165,37 @@ impl TerminalGuard {
             return Ok(());
         }
         self.restored = true;
-        let raw = disable_raw_mode();
-        let screen = execute!(
-            self.terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        );
-        let cursor = self.terminal.show_cursor();
-        raw.and(screen).and(cursor)
+        (self.restore)()
     }
 }
 
-impl Drop for TerminalGuard {
+impl<F: FnMut() -> io::Result<()>> Drop for RestoreGuard<F> {
     fn drop(&mut self) {
         let _ = self.restore();
     }
 }
 
 pub fn run(config: Config, workspace: PathBuf) -> io::Result<()> {
-    let mut guard = TerminalGuard::enter()?;
-    let result = run_loop(&mut guard.terminal, config, workspace);
-    let restore = guard.restore();
-    result.and(restore)
+    enable_raw_mode()?;
+    let mut raw_guard = RestoreGuard::new(disable_raw_mode);
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let mut screen_guard = RestoreGuard::new(|| {
+        execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            crossterm::cursor::Show
+        )
+    });
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let result = run_loop(&mut terminal, config, workspace);
+    let raw = raw_guard.restore();
+    let screen = screen_guard.restore();
+    let cursor = terminal.show_cursor();
+    result.and(raw).and(screen).and(cursor)
 }
 
 fn run_loop(
@@ -437,5 +432,68 @@ fn status_color(status: NodeStatus) -> Color {
         NodeStatus::Running => Color::Green,
         NodeStatus::Error => Color::Red,
         NodeStatus::Stopped => Color::Gray,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EnvVar, NodeSpec};
+    use std::{
+        sync::atomic::AtomicUsize,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn restore_guard_runs_once_on_explicit_restore_or_drop() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            let mut guard = RestoreGuard::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            guard.restore().unwrap();
+            guard.restore().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let drop_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let drop_calls = Arc::clone(&drop_calls);
+            let _guard = RestoreGuard::new(move || {
+                drop_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        }
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_app_signals_quit_and_reaps_running_nodes() {
+        let config = Config {
+            title: "test".to_string(),
+            nodes: vec![NodeSpec {
+                name: "sleeper".to_string(),
+                command: "sleep".to_string(),
+                args: vec!["30".to_string()],
+                cwd: None,
+                env: vec![EnvVar {
+                    key: "RUST_LOG".to_string(),
+                    value: "error".to_string(),
+                }],
+            }],
+        };
+        let app = App::new(config, std::env::temp_dir());
+        let node = Arc::clone(&app.nodes[0]);
+        let should_quit = Arc::clone(&app.should_quit);
+        app.start_all();
+        assert_eq!(node.lock().unwrap().status, NodeStatus::Running);
+
+        let started = Instant::now();
+        drop(app);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(should_quit.load(Ordering::Relaxed));
+        assert_eq!(node.lock().unwrap().status, NodeStatus::Stopped);
     }
 }

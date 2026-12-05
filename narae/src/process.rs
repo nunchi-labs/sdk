@@ -277,5 +277,33 @@ mod tests {
         let started = Instant::now();
         drop(node);
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Dropping an idle node with no child is also a no-op.
+        drop(Node::new(spec("sleep", &["30"])));
+    }
+
+    #[test]
+    fn stop_shared_reaps_child_even_when_mutex_is_poisoned() {
+        let node = Arc::new(Mutex::new(Node::new(spec("sleep", &["30"]))));
+        Node::start(
+            &node,
+            std::env::temp_dir(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let poisoned = Arc::clone(&node);
+        let _ = thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison mutex");
+        })
+        .join();
+        assert!(node.is_poisoned());
+
+        Node::stop_shared(&node);
+        assert_eq!(
+            node.lock().unwrap_or_else(|e| e.into_inner()).status,
+            NodeStatus::Stopped
+        );
     }
 }

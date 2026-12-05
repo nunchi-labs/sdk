@@ -109,3 +109,25 @@ fn normalize_required_path(path: PathBuf) -> Result<PathBuf, std::io::Error> {
 fn normalize_path(path: Option<PathBuf>) -> Result<Option<PathBuf>, std::io::Error> {
     path.map(normalize_required_path).transpose()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_paths_resolves_relative_and_preserves_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            normalize_required_path(PathBuf::from("testnet")).unwrap(),
+            cwd.join("testnet")
+        );
+        let abs = std::env::temp_dir().join("xtask-abs");
+        assert_eq!(normalize_required_path(abs.clone()).unwrap(), abs);
+        assert_eq!(normalize_path(None).unwrap(), None);
+        assert_eq!(
+            normalize_path(Some(PathBuf::from("storage"))).unwrap(),
+            Some(cwd.join("storage"))
+        );
+        assert_eq!(normalize_path(Some(abs.clone())).unwrap(), Some(abs));
+    }
+}
