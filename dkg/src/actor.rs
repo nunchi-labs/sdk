@@ -656,7 +656,11 @@ where
                         // At or past the midpoint, finalize dealer if not already done.
                         if matches!(phase, EpochPhase::Midpoint | EpochPhase::Late) {
                             if let Some(ref mut ds) = dealer_state {
-                                ds.finalize::<N3f1>();
+                                if let Err(err) = ds.finalize::<_, N3f1>(&mut storage, epoch).await
+                                {
+                                    error!(%epoch, %err, "failed to persist finalized DKG dealer log");
+                                    break 'actor;
+                                }
                             }
                         }
 
@@ -769,22 +773,48 @@ where
                                     )
                                 }
                             } else {
-                                let mut logs = Logs::<_, _, N3f1>::new(round.clone());
-                                for (dealer, log) in checked_logs {
-                                    logs.record(dealer, log);
-                                }
+                                let build_logs = || {
+                                    let mut logs = Logs::<_, _, N3f1>::new(round.clone());
+                                    for (dealer, log) in &checked_logs {
+                                        logs.record(dealer.clone(), log.clone());
+                                    }
+                                    logs
+                                };
+                                // Initial DKG deals shares to `peer_config.dealers(0)`. Keep
+                                // `epoch_state.round` (0) on success so the first reshare epoch
+                                // draws its dealers from `dealers(0) == new_output.players()`.
                                 if let Some(ps) = player_state.take() {
                                     match ps.finalize::<N3f1>(
                                         self.context.as_present_mut(),
-                                        logs,
+                                        build_logs(),
                                         &Sequential,
                                     ) {
                                         Ok((new_output, new_share)) => (
                                             true,
-                                            epoch_state.round + 1,
+                                            epoch_state.round,
                                             Some(new_output),
                                             Some(new_share),
                                         ),
+                                        Err(FinalizeError::Error(
+                                            FeldmanError::MissingPlayerDealing,
+                                        )) => match observe::<_, _, N3f1>(
+                                            self.context.as_present_mut(),
+                                            build_logs(),
+                                            &Sequential,
+                                        ) {
+                                            Ok(output) => (
+                                                true,
+                                                epoch_state.round,
+                                                Some(output),
+                                                None,
+                                            ),
+                                            Err(_) => (
+                                                false,
+                                                epoch_state.round,
+                                                epoch_state.output.clone(),
+                                                epoch_state.share.clone(),
+                                            ),
+                                        },
                                         Err(_) => (
                                             false,
                                             epoch_state.round,
@@ -795,12 +825,12 @@ where
                                 } else {
                                     match observe::<_, _, N3f1>(
                                         self.context.as_present_mut(),
-                                        logs,
+                                        build_logs(),
                                         &Sequential,
                                     ) {
                                         Ok(output) => (
                                             true,
-                                            epoch_state.round + 1,
+                                            epoch_state.round,
                                             Some(output),
                                             None,
                                         ),
@@ -899,11 +929,13 @@ where
         let info = bootstrap.config.round_info(&bootstrap.checkpoint)?;
         let checkpoint_digest = Sha256::hash(&[bootstrap.checkpoint.encode().as_ref()]);
         if let Some(reconciliation) = storage.reconciliation() {
-            if reconciliation.phase == ReconciliationPhase::Importing
-                && (reconciliation.checkpoint_digest != checkpoint_digest
-                    || reconciliation.target_epoch != bootstrap.checkpoint.epoch)
-            {
-                return Err(ReconciliationError::ImportInProgressConflict);
+            if reconciliation.phase == ReconciliationPhase::Importing {
+                let is_rollback = bootstrap.checkpoint.epoch < reconciliation.target_epoch;
+                let same_epoch_conflict = bootstrap.checkpoint.epoch == reconciliation.target_epoch
+                    && reconciliation.checkpoint_digest != checkpoint_digest;
+                if is_rollback || same_epoch_conflict {
+                    return Err(ReconciliationError::ImportInProgressConflict);
+                }
             }
         }
         let importing = Reconciliation {

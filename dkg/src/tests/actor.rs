@@ -610,3 +610,231 @@ fn public_transition_continues_shareless_when_player_dealing_is_missing() {
         let _ = handle.await;
     });
 }
+
+#[test_traced]
+fn initial_dkg_success_keeps_round_zero_for_rotating_committee() {
+    let executor = deterministic::Runner::seeded(21);
+    executor.start(|context| async move {
+        const EPOCH_LENGTH: u64 = 10;
+        // Rotating committee: 5 participants, 4 per round so dealers(1) != dealers(0).
+        let (peer_config, participants) = peer_config(5, vec![4]);
+        let namespace = b"initial_dkg_rotating_committee".to_vec();
+        let dealers = peer_config.participants.clone();
+        let players = peer_config.dealers(0);
+        // Pick an observer not in `players` so `observe` drives epoch-0 completion.
+        let self_pk = peer_config
+            .participants
+            .iter()
+            .find(|pk| players.position(pk).is_none())
+            .cloned()
+            .expect("observer participant should exist");
+        let signer = participants
+            .get(&self_pk)
+            .cloned()
+            .expect("signer should exist");
+
+        let round = commonware_cryptography::bls12381::dkg::feldman_desmedt::Info::new::<N3f1>(
+            &namespace,
+            0,
+            None,
+            Mode::NonZeroCounter,
+            Reveal::V1,
+            dealers.clone(),
+            players.clone(),
+        )
+        .expect("round info should be valid");
+
+        let logs: Vec<_> = dealers
+            .iter()
+            .map(|dealer_pk| {
+                let dealer_signer = participants
+                    .get(dealer_pk)
+                    .cloned()
+                    .expect("dealer signer should exist");
+                let (mut dealer, public, private) = Dealer::<MinSig, _>::start::<N3f1>(
+                    commonware_utils::test_rng(),
+                    round.clone(),
+                    dealer_signer,
+                    None,
+                )
+                .expect("dealer should start");
+                for (player_pk, private) in private {
+                    let player_signer = participants
+                        .get(&player_pk)
+                        .cloned()
+                        .expect("player signer should exist");
+                    let mut player =
+                        Player::new(round.clone(), player_signer).expect("player should start");
+                    let ack = player
+                        .dealer_message::<N3f1>(dealer_pk.clone(), public.clone(), private)
+                        .expect("valid dealing")
+                        .expect("valid ack");
+                    dealer.receive_player_ack(player_pk, ack).unwrap();
+                }
+                dealer.finalize::<N3f1>()
+            })
+            .collect();
+
+        let (actor, mut mailbox) = Actor::<_, _, TestBlock>::new(
+            context.child("actor"),
+            Config {
+                manager: NoopManager::<Ed25519PublicKey>::default(),
+                signer,
+                mailbox_size: NZUsize!(16),
+                execution: Execution::default(),
+                partition_prefix: "initial_dkg_rotating".to_string(),
+                peer_config: peer_config.clone(),
+                secondary_nodes: Default::default(),
+                max_supported_mode: crate::MAX_SUPPORTED_MODE,
+                namespace,
+                storage_protector: StorageProtector::new(TEST_STORAGE_KEY),
+                epoch_length: NZU64!(EPOCH_LENGTH),
+            },
+        );
+        let (sender, receiver) = inert_channel(&peer_config.participants);
+        let (orchestrator_sender, mut orchestrator_receiver) =
+            mailbox::new(context.child("orchestrator_mailbox"), NZUsize!(4));
+        let handle = actor.start(
+            None,
+            None,
+            crate::orchestrator::Mailbox::new(orchestrator_sender),
+            (sender, receiver),
+            Box::new(ContinueOnUpdate),
+        );
+
+        let Some(Message::Enter(epoch0)) = orchestrator_receiver.recv().await else {
+            panic!("actor should enter epoch 0");
+        };
+        assert_eq!(epoch0.epoch, Epoch::zero());
+
+        for height in 0..EPOCH_LENGTH {
+            let log = logs.get(height as usize).cloned();
+            let (ack, waiter) = Exact::handle();
+            assert!(mailbox
+                .report(MarshalUpdate::Block(
+                    {
+                        let block = test_block(height, log);
+                        commonware_cryptography::Digested::precomputed(
+                            block.clone(),
+                            block.digest(),
+                        )
+                    },
+                    ack,
+                ))
+                .accepted());
+            waiter.await.expect("finalized block should be acknowledged");
+        }
+
+        // Epoch 0 exits before epoch 1 enters with dealers(0) == output.players().
+        let Some(Message::Exit(exited)) = orchestrator_receiver.recv().await else {
+            panic!("actor should exit epoch 0");
+        };
+        assert_eq!(exited, Epoch::zero());
+        let Some(Message::Enter(epoch1)) = orchestrator_receiver.recv().await else {
+            panic!("actor should enter epoch 1");
+        };
+        assert_eq!(epoch1.epoch, Epoch::new(1));
+        assert_eq!(epoch1.dealers, peer_config.dealers(0));
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
+#[test_traced]
+fn newer_authenticated_checkpoint_supersedes_interrupted_import() {
+    let executor = deterministic::Runner::seeded(22);
+    executor.start(|mut context| async move {
+        const EPOCH_LENGTH: u64 = 10;
+        let (peer_config, participants) = peer_config(4, vec![4]);
+        let namespace = b"reconcile_interrupted_import".to_vec();
+        let self_pk = peer_config.participants.iter().next().cloned().unwrap();
+        let signer = participants.get(&self_pk).cloned().unwrap();
+        let partition_prefix = "reconcile_interrupted_import".to_string();
+
+        let (output, _shares) = deal::<MinSig, _, N3f1>(
+            &mut context,
+            Mode::NonZeroCounter,
+            peer_config.dealers(0),
+        )
+        .expect("deal should succeed");
+        let protocol_config = crate::DkgProtocolConfig {
+            state_format_version: crate::STATE_FORMAT_VERSION,
+            namespace: namespace.clone(),
+            epoch_length: NZU64!(EPOCH_LENGTH),
+            participants: peer_config.participants.clone(),
+            num_participants_per_round: peer_config.num_participants_per_round.clone(),
+            mode: Mode::NonZeroCounter,
+            mode_version: 0,
+            fault_model: crate::public::N3F1_FAULT_MODEL,
+            trusted_initial_identity: *output.public().public(),
+        };
+        let mut checkpoint =
+            crate::PublicCheckpoint::genesis(&protocol_config, output.clone()).unwrap();
+        checkpoint.epoch = Epoch::new(6);
+        checkpoint.activation_height = Height::new(59);
+
+        // Simulate a crash mid-import of an earlier epoch (5).
+        {
+            let mut storage = Storage::<_, MinSig, _>::init(
+                context.child("pre_crash_storage"),
+                &partition_prefix,
+                StorageProtector::new(TEST_STORAGE_KEY),
+                namespace.clone(),
+                self_pk.clone(),
+                NZU32!(4),
+                crate::MAX_SUPPORTED_MODE,
+            )
+            .await
+            .expect("storage init should succeed");
+            storage
+                .set_reconciliation(crate::state::Reconciliation {
+                    format_version: crate::STATE_FORMAT_VERSION,
+                    checkpoint_digest: sha256::Digest::from([9u8; 32]),
+                    target_epoch: Epoch::new(5),
+                    phase: crate::state::ReconciliationPhase::Importing,
+                })
+                .await
+                .expect("set importing marker");
+        }
+
+        let (actor, _mailbox) = Actor::<_, _, TestBlock>::new(
+            context.child("actor"),
+            Config {
+                manager: NoopManager::<Ed25519PublicKey>::default(),
+                signer,
+                mailbox_size: NZUsize!(16),
+                execution: Execution::default(),
+                partition_prefix,
+                peer_config: peer_config.clone(),
+                secondary_nodes: Default::default(),
+                max_supported_mode: crate::MAX_SUPPORTED_MODE,
+                namespace,
+                storage_protector: StorageProtector::new(TEST_STORAGE_KEY),
+                epoch_length: NZU64!(EPOCH_LENGTH),
+            },
+        );
+        let (sender, receiver) = inert_channel(&peer_config.participants);
+        let (orchestrator_sender, mut orchestrator_receiver) =
+            mailbox::new(context.child("orchestrator_mailbox"), NZUsize!(4));
+        let handle = actor.start_authenticated(
+            crate::AuthenticatedBootstrap {
+                config: protocol_config,
+                checkpoint,
+                logs: Vec::new(),
+                initial_share: None,
+            },
+            crate::orchestrator::Mailbox::new(orchestrator_sender),
+            (sender, receiver),
+            Box::new(ContinueOnUpdate),
+        );
+
+        let Some(Message::Enter(transition)) = orchestrator_receiver.recv().await else {
+            panic!("newer checkpoint should supersede interrupted earlier import");
+        };
+        assert_eq!(transition.epoch, Epoch::new(6));
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}

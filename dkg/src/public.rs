@@ -57,6 +57,9 @@ impl<V: Variant, P: PublicKey> DkgProtocolConfig<V, P> {
         if self.namespace.is_empty() {
             return Err(Error::EmptyNamespace);
         }
+        if self.epoch_length.get() <= 1 {
+            return Err(Error::InvalidEpochLength);
+        }
         if self.participants.is_empty() {
             return Err(Error::EmptyParticipants);
         }
@@ -493,6 +496,8 @@ pub enum Error {
     UnsupportedFormat(u16),
     #[error("DKG namespace must not be empty")]
     EmptyNamespace,
+    #[error("DKG epoch length must be greater than 1")]
+    InvalidEpochLength,
     #[error("DKG participant set must not be empty")]
     EmptyParticipants,
     #[error("DKG round schedule must not be empty")]

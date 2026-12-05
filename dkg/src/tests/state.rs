@@ -835,7 +835,10 @@ fn test_late_ack_after_finalize_is_not_persisted() {
             .expect("valid dealing")
             .expect("valid ack");
 
-        dealer.finalize::<N3f1>();
+        dealer
+            .finalize::<_, N3f1>(&mut storage, Epoch::zero())
+            .await
+            .expect("dealer finalize should persist");
         let log = dealer.finalized().expect("finalized log");
 
         let result = dealer
@@ -1048,12 +1051,104 @@ fn invalid_ack_does_not_change_the_recovered_dealer_log() {
                 .all(|(player, _, _)| player != player_pk),
             "recovery must replay the valid ack"
         );
-        dealer.finalize::<N3f1>();
-        recovered.finalize::<N3f1>();
+        dealer
+            .finalize::<_, N3f1>(&mut storage, epoch)
+            .await
+            .expect("dealer finalize should persist");
+        recovered
+            .finalize::<_, N3f1>(&mut storage, epoch)
+            .await
+            .expect("recovered dealer finalize should succeed");
         assert_eq!(
             dealer.finalized().expect("live log").encode(),
             recovered.finalized().expect("recovered log").encode(),
             "restart must sign the same dealer log"
+        );
+    });
+}
+
+#[test_traced]
+fn finalized_dealer_log_persists_across_restart_and_rejects_late_acks() {
+    let executor = deterministic::Runner::default();
+    executor.start(|mut context| async move {
+        let signers = create_test_signers(4);
+        let round_info = create_round_info(&signers);
+        let dealer_signer = signers[0].clone();
+        let dealer_pk = dealer_signer.public_key();
+        let epoch = Epoch::zero();
+        let partition = "dealer_finalize_restart";
+        let seed = Summary::random(&mut context);
+
+        let mut storage = Storage::<_, MinPk, _>::init(
+            context.child("storage_1"),
+            partition,
+            StorageProtector::new(TEST_STORAGE_KEY),
+            b"dkg_test_namespace".to_vec(),
+            dealer_pk.clone(),
+            NZU32!(4),
+            crate::MAX_SUPPORTED_MODE,
+        )
+        .await
+        .expect("storage init should succeed");
+
+        let mut dealer = storage
+            .create_dealer::<_, N3f1>(epoch, dealer_signer.clone(), round_info.clone(), None, seed)
+            .expect("dealer should be created");
+
+        let player_signer = signers[1].clone();
+        let player_pk = player_signer.public_key();
+        let (pub_msg, priv_msg) = dealer
+            .shares_to_distribute()
+            .find(|(player, _, _)| *player == player_pk)
+            .map(|(_, pub_msg, priv_msg)| (pub_msg, priv_msg))
+            .expect("player should have a share");
+
+        // Finalize before receiving player 1's ack, then simulate a crash before block inclusion.
+        dealer
+            .finalize::<_, N3f1>(&mut storage, epoch)
+            .await
+            .expect("finalize should persist");
+        let log_before_crash = dealer.finalized().expect("finalized log");
+        drop(dealer);
+        drop(storage);
+
+        let mut recovered_storage = Storage::<_, MinPk, _>::init(
+            context.child("storage_2"),
+            partition,
+            StorageProtector::new(TEST_STORAGE_KEY),
+            b"dkg_test_namespace".to_vec(),
+            dealer_pk.clone(),
+            NZU32!(4),
+            crate::MAX_SUPPORTED_MODE,
+        )
+        .await
+        .expect("storage recovery should succeed");
+
+        let mut recovered_dealer = recovered_storage
+            .create_dealer::<_, N3f1>(epoch, dealer_signer, round_info.clone(), None, seed)
+            .expect("recovered dealer should still expose persisted finalized log");
+
+        let mut crypto_player = Player::new(round_info, player_signer).expect("valid player");
+        let late_ack = crypto_player
+            .dealer_message::<N3f1>(dealer_pk, pub_msg, priv_msg)
+            .expect("valid dealing")
+            .expect("valid ack");
+
+        assert!(
+            !recovered_dealer
+                .handle(&mut recovered_storage, epoch, player_pk, late_ack)
+                .await,
+            "late ack after crash must be rejected once finalized log was persisted"
+        );
+        recovered_dealer
+            .finalize::<_, N3f1>(&mut recovered_storage, epoch)
+            .await
+            .expect("re-finalize should be a no-op");
+        let log_after_crash = recovered_dealer.finalized().expect("recovered log");
+        assert_eq!(
+            log_before_crash.encode(),
+            log_after_crash.encode(),
+            "dealer must not equivocate across crash/restart after finalize"
         );
     });
 }
